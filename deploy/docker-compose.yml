@@ -1,0 +1,20 @@
+services:
+  pulsegrid:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pulsegrid-server
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    environment:
+      PG_LISTEN_ADDR: ":8080"
+      PG_DATA_DIR: "/data"
+      PG_ADMIN_USER: "admin"
+      PG_ADMIN_PASS: "${PG_ADMIN_PASS:-CHANGE_ME_ADMIN_PASSWORD}"
+      PG_TRUST_PROXY: "true"
+    volumes:
+      - pulsegrid_data:/data
+
+volumes:
+  pulsegrid_data:

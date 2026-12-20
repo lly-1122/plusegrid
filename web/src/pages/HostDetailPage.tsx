@@ -1,0 +1,1070 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Box,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cpu,
+  HardDrive,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+} from 'lucide-react';
+import { api, formatBytes, formatBytesRate, formatClock } from '../api/client';
+import { HostSettingsModal } from '../components/HostSettingsModal';
+import { MetricBar } from '../components/MetricBar';
+import { QuickMuteMenu } from '../components/QuickMuteMenu';
+import {
+  RouterDevicesTable,
+  RouterGuardStrip,
+  RouterWifiStationsTable,
+} from '../components/RouterDetailPanels';
+import { ChartSyncProvider, SyncChart } from '../components/SyncChart';
+import { useI18n } from '../i18n';
+import { localizeIncidentText } from '../i18n/incidentText';
+import type {
+  ContainerMetric,
+  HostMetricsResponse,
+  HostOverview,
+  Incident,
+  RouterSnapshot,
+  Silence,
+  TimeRangePreset,
+} from '../types/monitor';
+
+interface HostDetailPageProps {
+  hostId: string;
+  liveTick: number;
+  activeIncidents: Incident[];
+  activeSilences: Silence[];
+  onBack: () => void;
+  onSelectIncident: (id: string) => void;
+  onHostChanged: () => void;
+  onAlertsChanged: () => void;
+}
+
+const PRESETS: TimeRangePreset[] = ['15m', '1h', '6h', '24h', '7d', '30d'];
+const HIDDEN_ROUTER_TAGS = new Set(['router', 'gateway', 'ap', 'prometheus', 'prom', 'openwrt']);
+
+export function HostDetailPage({
+  hostId,
+  liveTick,
+  activeIncidents,
+  activeSilences,
+  onBack,
+  onSelectIncident,
+  onHostChanged,
+  onAlertsChanged,
+}: HostDetailPageProps) {
+  const { locale, t, formatRelativeTime, formatUptime, statusLabel } = useI18n();
+  const [host, setHost] = useState<HostOverview | null>(null);
+  const [containers, setContainers] = useState<ContainerMetric[]>([]);
+  const [routerSnap, setRouterSnap] = useState<RouterSnapshot | null>(null);
+  const [scraping, setScraping] = useState(false);
+  const [scrapeErr, setScrapeErr] = useState('');
+  const [metrics, setMetrics] = useState<HostMetricsResponse | null>(null);
+  const [range, setRange] = useState<TimeRangePreset>('1h');
+  const [customWindow, setCustomWindow] = useState<{ from: number; to: number } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+
+  const [selectedCid, setSelectedCid] = useState<string | null>(null);
+  const [containerSeries, setContainerSeries] = useState<ContainerMetric[]>([]);
+  const [loadingContainer, setLoadingContainer] = useState(false);
+
+  const fetchAll = useCallback(async () => {
+    try {
+      const [detailRes, metricsRes] = await Promise.all([
+        api.getHost(hostId),
+        api.getHostMetrics(
+          hostId,
+          customWindow ? { from: customWindow.from, to: customWindow.to } : { range },
+        ),
+      ]);
+      setHost(detailRes.host);
+      setContainers(detailRes.containers ?? []);
+      setRouterSnap(detailRes.router_snapshot ?? null);
+      setMetrics(metricsRes);
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load host details');
+    } finally {
+      setLoading(false);
+    }
+  }, [hostId, range, customWindow]);
+
+  useEffect(() => {
+    fetchAll();
+  }, [fetchAll, liveTick]);
+
+  useEffect(() => {
+    if (!selectedCid) {
+      setContainerSeries([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingContainer(true);
+    api
+      .getContainerMetrics(
+        hostId,
+        selectedCid,
+        customWindow ? { from: customWindow.from, to: customWindow.to } : { range },
+      )
+      .then((res) => {
+        if (!cancelled) setContainerSeries(res.points ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setContainerSeries([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingContainer(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostId, selectedCid, range, customWindow, liveTick]);
+
+  const handleScrapeNow = async () => {
+    setScraping(true);
+    setScrapeErr('');
+    try {
+      await api.scrapeHostNow(hostId);
+      await fetchAll();
+    } catch (err) {
+      setScrapeErr(err instanceof Error ? err.message : 'Scrape failed');
+      await fetchAll();
+    } finally {
+      setScraping(false);
+    }
+  };
+
+  const isPromHost = host?.config.source_type === 'prometheus';
+  const effectiveScrapeError = scrapeErr || routerSnap?.scrape_error || '';
+  const routerPoints = metrics?.router_points ?? [];
+  const points = metrics?.points ?? [];
+  const includeDate =
+    customWindow != null
+      ? customWindow.to - customWindow.from > 12 * 3600
+      : range === '24h' || range === '7d' || range === '30d';
+
+  const handleBrush = useCallback((fromTs: number, toTs: number) => {
+    setCustomWindow({ from: fromTs, to: toTs });
+  }, []);
+
+  const chartData = useMemo(() => {
+    const isAgg = metrics?.resolution !== 'raw';
+    return {
+      cpu: [
+        {
+          key: 'cpu',
+          label: t('hostDetail.series.cpu'),
+          color: 'var(--pg-chart-1)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.cpu_pct })),
+        },
+        ...(isAgg
+          ? [
+              {
+                key: 'cpu_max',
+                label: t('hostDetail.series.peak'),
+                color: 'var(--pg-chart-3)',
+                dashed: true,
+                values: points.map((p) => ({ ts: p.ts, v: p.cpu_max ?? p.cpu_pct })),
+              },
+            ]
+          : []),
+      ],
+      mem: [
+        {
+          key: 'mem',
+          label: t('hostDetail.series.mem'),
+          color: 'var(--pg-chart-2)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.mem_pct })),
+        },
+        {
+          key: 'swap',
+          label: t('hostDetail.series.swap'),
+          color: 'var(--pg-chart-4)',
+          dashed: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.swap_pct })),
+        },
+      ],
+      net: [
+        {
+          key: 'rx',
+          label: isPromHost ? t('router.series.down') : t('hostDetail.series.rx'),
+          color: 'var(--pg-chart-1)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.net_rx_bps })),
+        },
+        {
+          key: 'tx',
+          label: isPromHost ? t('router.series.up') : t('hostDetail.series.tx'),
+          color: 'var(--pg-chart-2)',
+          values: points.map((p) => ({ ts: p.ts, v: p.net_tx_bps })),
+        },
+      ],
+      diskIO: [
+        {
+          key: 'read',
+          label: t('hostDetail.series.read'),
+          color: 'var(--pg-chart-4)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.disk_read_bps })),
+        },
+        {
+          key: 'write',
+          label: t('hostDetail.series.write'),
+          color: 'var(--pg-chart-3)',
+          values: points.map((p) => ({ ts: p.ts, v: p.disk_write_bps })),
+        },
+      ],
+      load: [
+        {
+          key: 'l1',
+          label: '1m',
+          color: 'var(--pg-chart-2)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.load1 })),
+        },
+        {
+          key: 'l5',
+          label: '5m',
+          color: 'var(--pg-chart-4)',
+          values: points.map((p) => ({ ts: p.ts, v: p.load5 })),
+        },
+        {
+          key: 'l15',
+          label: '15m',
+          color: 'var(--pg-chart-5)',
+          dashed: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.load15 })),
+        },
+      ],
+      diskCap: [
+        {
+          key: 'disk',
+          label: t('hostDetail.series.diskUsed'),
+          color: 'var(--pg-chart-3)',
+          fill: true,
+          values: points.map((p) => ({ ts: p.ts, v: p.disk_pct })),
+        },
+      ],
+      softirq: [
+        {
+          key: 'cpu0_si',
+          label: t('router.series.cpu0Softirq'),
+          color: 'var(--pg-chart-2)',
+          fill: true,
+          values: routerPoints.map((p) => ({ ts: p.ts, v: p.cpu0_softirq_pct })),
+        },
+        {
+          key: 'cpu1_si',
+          label: t('router.series.cpu1Softirq'),
+          color: 'var(--pg-chart-3)',
+          values: routerPoints.map((p) => ({ ts: p.ts, v: p.cpu1_softirq_pct })),
+        },
+      ],
+      conntrack: [
+        {
+          key: 'ct',
+          label: t('router.series.conntrack'),
+          color: 'var(--pg-chart-2)',
+          fill: true,
+          values: routerPoints.map((p) => ({ ts: p.ts, v: p.conntrack_entries })),
+        },
+      ],
+      wifiClients: [
+        {
+          key: 'sta',
+          label: t('router.series.clients'),
+          color: 'var(--pg-chart-1)',
+          fill: true,
+          values: routerPoints.map((p) => ({ ts: p.ts, v: p.wifi_clients_count })),
+        },
+      ],
+    };
+  }, [points, routerPoints, metrics?.resolution, isPromHost, t]);
+
+  if (loading && !host) {
+    return (
+      <div className="py-20 text-center text-xs text-[var(--pg-text-secondary)]">
+        {t('hostDetail.loading')}
+      </div>
+    );
+  }
+
+  const backLabel = isPromHost ? t('hostDetail.backNetwork') : t('hostDetail.back');
+  const sectionLabel = isPromHost ? t('nav.network') : t('nav.hosts');
+
+  if (error && !host) {
+    return (
+      <div className="max-w-[1360px] mx-auto pg-card rounded-2xl p-6 text-center space-y-3">
+        <div className="text-sm text-[var(--pg-danger)]">{error}</div>
+        <button
+          onClick={onBack}
+          className="px-3 py-1.5 rounded-lg bg-[var(--pg-surface-elevated)] text-xs text-[var(--pg-text)]"
+        >
+          {backLabel}
+        </button>
+      </div>
+    );
+  }
+
+  if (!host) return null;
+
+  const routerRole = (routerSnap?.role || host.config.router_role || '').toLowerCase();
+  const roleLabel =
+    routerRole === 'gateway'
+      ? t('router.role.gateway')
+      : routerRole === 'ap'
+        ? t('router.role.ap')
+        : t('router.role.generic');
+  const displayTags = isPromHost
+    ? host.tags.filter((tag) => !HIDDEN_ROUTER_TAGS.has(tag.toLowerCase()))
+    : host.tags;
+
+  return (
+    <div className="max-w-[1360px] mx-auto space-y-5">
+      {/* Breadcrumb */}
+      <div className="flex items-center gap-1.5 text-xs text-[var(--pg-text-muted)]">
+        <button
+          type="button"
+          onClick={onBack}
+          className="hover:text-[var(--pg-text)] transition-colors duration-150"
+        >
+          {sectionLabel}
+        </button>
+        <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+        <span className="text-[var(--pg-text-secondary)] truncate">{host.name}</span>
+      </div>
+
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <button
+            onClick={onBack}
+            className="mt-0.5 p-2 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
+            title={backLabel}
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-semibold tracking-tight text-[var(--pg-text)]">{host.name}</h1>
+              {isPromHost && (
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                  {roleLabel}
+                </span>
+              )}
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
+                  host.status === 'online'
+                    ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] border border-[var(--pg-ok-border)]'
+                    : host.status === 'offline'
+                      ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
+                      : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] border border-[var(--pg-border)]'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    host.status === 'online'
+                      ? 'bg-[var(--pg-ok-solid)]'
+                      : host.status === 'offline'
+                        ? 'bg-[var(--pg-danger-solid)]'
+                        : 'bg-[var(--pg-text-muted)]'
+                  }`}
+                />
+                {statusLabel(host.status)}
+              </span>
+              {displayTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)]"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--pg-text-secondary)] mt-1">
+              {host.hostname && <span>{host.hostname}</span>}
+              {host.platform && <span>· {host.platform}</span>}
+              {host.arch && <span>· {host.arch}</span>}
+              {host.kernel && <span>· {t('hostDetail.kernel', { k: host.kernel })}</span>}
+              {host.ip_addrs.length > 0 && (
+                <span className="font-mono">· {host.ip_addrs.join(', ')}</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <QuickMuteMenu
+            entityType="host"
+            entityId={host.id}
+            entityName={host.name}
+            activeSilence={activeSilences.find(
+              (s) =>
+                (s.entity_type === '' && s.entity_id === '') ||
+                (s.entity_type === 'host' && (s.entity_id === '' || s.entity_id === host.id)),
+            )}
+            onChanged={onAlertsChanged}
+          />
+          {isPromHost && (
+            <button
+              onClick={handleScrapeNow}
+              disabled={scraping}
+              className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] disabled:opacity-50 transition-colors duration-150 whitespace-nowrap"
+            >
+              {scraping ? t('router.scraping') : t('router.scrapeNow')}
+            </button>
+          )}
+          <button
+            onClick={fetchAll}
+            className="p-2 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
+            title={t('common.refresh')}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => setShowSettings(true)}
+            className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
+          >
+            <Settings className="w-3.5 h-3.5" /> {t('hostDetail.settings')}
+          </button>
+        </div>
+      </div>
+
+      {/* Active Incidents Strip */}
+      {(() => {
+        const hostIncs = activeIncidents.filter(
+          (i) =>
+            (i.entity_type === 'host' && i.entity_id === host.id) ||
+            (i.entity_type === 'container' && i.entity_id.startsWith(`${host.id}:`)),
+        );
+        if (hostIncs.length === 0) return null;
+        return (
+          <div className="space-y-1.5">
+            {hostIncs.map((inc) => {
+              const loc = localizeIncidentText(inc, locale);
+              return (
+                <button
+                  key={inc.id}
+                  type="button"
+                  onClick={() => onSelectIncident(inc.id)}
+                  className={`w-full text-left rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs transition-colors duration-150 ${
+                    inc.severity === 'critical'
+                      ? 'border-[var(--pg-danger-border)] bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
+                      : 'border-[var(--pg-warn-border)] bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span className="font-semibold truncate">{loc.title}</span>
+                    <span className="text-[11px] truncate hidden sm:inline">· {loc.summary}</span>
+                  </span>
+                  <span className="text-[11px] font-mono shrink-0 whitespace-nowrap">
+                    {t('common.inspectIncident')}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
+
+      {/* Unified Hardware & Live Summary Ribbon */}
+      <section className="pg-card rounded-2xl overflow-hidden">
+        <div className="grid grid-cols-2 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-[var(--pg-border-subtle)]">
+          <div className="px-5 py-4">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+              <span>{t('hostDetail.processor')}</span>
+              <Cpu className="w-3.5 h-3.5" />
+            </div>
+            <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+              {host.latest ? `${host.latest.cpu_pct.toFixed(1)}%` : '—'}{' '}
+              <span className="text-xs font-normal text-[var(--pg-text-secondary)]">
+                ({t('hostDetail.cores', { n: host.cpu_cores || '—' })})
+              </span>
+            </div>
+            <div className="text-[11px] text-[var(--pg-text-secondary)] truncate mt-1 tabular-nums">
+              {routerSnap
+                ? t('router.softirqSummary', {
+                    c0: routerSnap.cpu0_softirq_pct.toFixed(1),
+                    c1: routerSnap.cpu1_softirq_pct.toFixed(1),
+                  })
+                : host.cpu_model || t('hostDetail.awaitingHw')}
+            </div>
+          </div>
+
+          <div className="px-5 py-4">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+              <span>{routerSnap && routerSnap.mem_avail_bytes > 0 ? t('network.col.memory') : t('hostDetail.memory')}</span>
+              <HardDrive className="w-3.5 h-3.5" />
+            </div>
+            {routerSnap && routerSnap.mem_avail_bytes > 0 ? (
+              <>
+                <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                  {t('router.memAvailShort', { avail: formatBytes(routerSnap.mem_avail_bytes, 1) })}{' '}
+                  {host.latest && (
+                    <span className="text-xs font-normal text-[var(--pg-text-secondary)]">
+                      ({host.latest.mem_pct.toFixed(1)}%)
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                  {formatBytes(host.latest?.mem_used_bytes ?? 0, 0)} / {formatBytes(host.mem_total_bytes, 0)}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                  {host.latest ? `${host.latest.mem_pct.toFixed(1)}%` : '—'}
+                </div>
+                <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                  {host.latest
+                    ? `${formatBytes(host.latest.mem_used_bytes)} / ${formatBytes(host.latest.mem_total_bytes)}`
+                    : formatBytes(host.mem_total_bytes)}
+                </div>
+              </>
+            )}
+          </div>
+
+          {routerSnap && routerSnap.role === 'ap' ? (
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('router.wifiRadio')}</span>
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    routerSnap.wifi_radio_up === 1 ? 'bg-[var(--pg-ok-solid)]' : 'bg-[var(--pg-danger-solid)]'
+                  }`}
+                />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {t('router.wifiClients', { n: routerSnap.wifi_clients_count })}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] truncate tabular-nums mt-1">
+                {routerSnap.payload.wifi_radios?.[0]
+                  ? `${routerSnap.payload.wifi_radios[0].ssid} · Ch ${routerSnap.payload.wifi_radios[0].channel}`
+                  : '5G'}
+                {routerSnap.payload.temp_c ? ` · ${t('router.temp', { t: routerSnap.payload.temp_c.toFixed(1) })}` : ''}
+              </div>
+            </div>
+          ) : routerSnap && routerSnap.conntrack_limit > 0 ? (
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('router.conntrack')}</span>
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    routerSnap.conntrack_entries >= 4000 ? 'bg-[var(--pg-warn-solid)]' : 'bg-[var(--pg-ok-solid)]'
+                  }`}
+                />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {t('router.conntrackEntries', {
+                  used: routerSnap.conntrack_entries.toLocaleString(),
+                  limit: routerSnap.conntrack_limit.toLocaleString(),
+                })}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                {routerSnap.payload.temp_c
+                  ? t('router.temp', { t: routerSnap.payload.temp_c.toFixed(1) })
+                  : routerSnap.payload.wan_interface || '—'}
+              </div>
+            </div>
+          ) : (
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('hostDetail.storage')}</span>
+                <HardDrive className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {host.latest ? `${host.latest.disk_pct.toFixed(1)}%` : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                {host.latest
+                  ? `${formatBytes(host.latest.disk_used_bytes)} / ${formatBytes(host.latest.disk_total_bytes)}`
+                  : formatBytes(host.disk_total_bytes)}
+              </div>
+            </div>
+          )}
+
+          <div className="px-5 py-4">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+              <span>{t('hostDetail.uptimeAgent')}</span>
+              <Clock className="w-3.5 h-3.5" />
+            </div>
+            <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+              {host.latest ? formatUptime(host.latest.uptime_sec) : '—'}
+            </div>
+            <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1 truncate">
+              {routerSnap
+                ? t('router.scrapeMeta', {
+                    ms: routerSnap.scrape_ms,
+                    time: formatRelativeTime(host.last_seen_at),
+                  })
+                : `${host.agent_version || t('status.pending')} · ${t('hostDetail.seenAgo', { time: formatRelativeTime(host.last_seen_at) })}`}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Prometheus Scrape Error Banner */}
+      {isPromHost && effectiveScrapeError && (
+        <div className="rounded-xl border border-[var(--pg-danger-border)] bg-[var(--pg-danger-soft)] px-3.5 py-2.5 flex items-center gap-2 text-xs text-[var(--pg-danger)]">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span className="font-mono break-all">{effectiveScrapeError}</span>
+        </div>
+      )}
+
+      {/* Gateway Campus Anti-Detection Guards */}
+      {routerSnap && routerSnap.has_campus_guards && <RouterGuardStrip snapshot={routerSnap} />}
+
+      {/* Time Range Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] p-0.5">
+          {PRESETS.map((p) => (
+            <button
+              key={p}
+              onClick={() => {
+                setCustomWindow(null);
+                setRange(p);
+              }}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                !customWindow && range === p
+                  ? 'bg-[var(--pg-accent-soft)] text-[var(--pg-accent)]'
+                  : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text)]'
+              }`}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {customWindow && (
+            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] tabular-nums">
+              <span>
+                {t('hostDetail.zoom', {
+                  from: formatClock(customWindow.from, true),
+                  to: formatClock(customWindow.to, true),
+                })}
+              </span>
+              <button
+                onClick={() => setCustomWindow(null)}
+                className="inline-flex items-center gap-1 font-semibold hover:underline whitespace-nowrap"
+              >
+                <RotateCcw className="w-3 h-3" /> {t('hostDetail.reset')}
+              </button>
+            </div>
+          )}
+          <span className="text-[11px] text-[var(--pg-text-muted)]">
+            {t('hostDetail.dragHint')}{' '}
+            <strong className="font-mono text-[var(--pg-text-secondary)]">
+              {metrics?.resolution ?? 'raw'}
+            </strong>
+          </span>
+        </div>
+      </div>
+
+      {/* Synchronized Crosshair 6-Chart Grid */}
+      <ChartSyncProvider>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <SyncChart
+            title={t('hostDetail.chart.cpu')}
+            subtitle={
+              metrics?.stats
+                ? t('hostDetail.avgPeak', {
+                    avg: metrics.stats.cpu_avg.toFixed(1),
+                    peak: metrics.stats.cpu_max.toFixed(1),
+                  })
+                : undefined
+            }
+            series={chartData.cpu}
+            fixedMax={100}
+            formatValue={(v) => `${v.toFixed(1)}%`}
+            onBrushRange={handleBrush}
+            includeDate={includeDate}
+          />
+
+          <SyncChart
+            title={t('hostDetail.chart.mem')}
+            subtitle={
+              metrics?.stats
+                ? t('hostDetail.avgPeak', {
+                    avg: metrics.stats.mem_avg.toFixed(1),
+                    peak: metrics.stats.mem_max.toFixed(1),
+                  })
+                : undefined
+            }
+            series={chartData.mem}
+            fixedMax={100}
+            formatValue={(v) => `${v.toFixed(1)}%`}
+            onBrushRange={handleBrush}
+            includeDate={includeDate}
+          />
+
+          <SyncChart
+            title={
+              routerSnap?.payload.wan_interface
+                ? `${t('hostDetail.chart.net')} (${routerSnap.payload.wan_interface})`
+                : t('hostDetail.chart.net')
+            }
+            series={chartData.net}
+            minMax={1024}
+            formatValue={(v) => formatBytesRate(v)}
+            onBrushRange={handleBrush}
+            includeDate={includeDate}
+          />
+
+          {isPromHost ? (
+            <SyncChart
+              title={t('router.chart.softirq')}
+              series={chartData.softirq}
+              minMax={10}
+              formatValue={(v) => `${v.toFixed(1)}%`}
+              onBrushRange={handleBrush}
+              includeDate={includeDate}
+            />
+          ) : (
+            <SyncChart
+              title={t('hostDetail.chart.diskIO')}
+              series={chartData.diskIO}
+              minMax={1024}
+              formatValue={(v) => formatBytesRate(v)}
+              onBrushRange={handleBrush}
+              includeDate={includeDate}
+            />
+          )}
+
+          <SyncChart
+            title={t('hostDetail.chart.load')}
+            series={chartData.load}
+            minMax={1}
+            formatValue={(v) => v.toFixed(2)}
+            onBrushRange={handleBrush}
+            includeDate={includeDate}
+          />
+
+          {isPromHost && routerSnap?.role === 'ap' ? (
+            <SyncChart
+              title={t('router.chart.wifiClients')}
+              series={chartData.wifiClients}
+              minMax={10}
+              formatValue={(v) => `${Math.round(v)}`}
+              onBrushRange={handleBrush}
+              includeDate={includeDate}
+            />
+          ) : isPromHost ? (
+            <SyncChart
+              title={t('router.chart.conntrack')}
+              subtitle={
+                routerSnap?.conntrack_limit
+                  ? t('router.conntrackEntries', {
+                      used: routerSnap.conntrack_entries.toLocaleString(),
+                      limit: routerSnap.conntrack_limit.toLocaleString(),
+                    })
+                  : undefined
+              }
+              series={chartData.conntrack}
+              minMax={1000}
+              formatValue={(v) => `${Math.round(v)}`}
+              onBrushRange={handleBrush}
+              includeDate={includeDate}
+            />
+          ) : (
+            <SyncChart
+              title={t('hostDetail.chart.diskCap')}
+              subtitle={
+                host.latest
+                  ? t('hostDetail.procsSummary', {
+                      total: host.latest.procs_total,
+                      running: host.latest.procs_running,
+                    })
+                  : undefined
+              }
+              series={chartData.diskCap}
+              fixedMax={100}
+              formatValue={(v) => `${v.toFixed(1)}%`}
+              onBrushRange={handleBrush}
+              includeDate={includeDate}
+            />
+          )}
+        </div>
+      </ChartSyncProvider>
+
+      {/* Router Telemetry Tables OR Docker Containers Section */}
+      {isPromHost && routerSnap ? (
+        <div className="space-y-4">
+          {(routerSnap.role === 'ap' || (routerSnap.payload.wifi_stations?.length ?? 0) > 0) && (
+            <RouterWifiStationsTable snapshot={routerSnap} />
+          )}
+          {(routerSnap.has_campus_guards || (routerSnap.payload.devices?.length ?? 0) > 0) && (
+            <RouterDevicesTable snapshot={routerSnap} />
+          )}
+        </div>
+      ) : (
+        <div className="pg-card rounded-2xl overflow-hidden">
+        <div className="px-5 py-3 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Box className="w-4 h-4 text-[var(--pg-info)]" />
+            <h2 className="text-[13px] font-semibold text-[var(--pg-text)]">
+              {t('hostDetail.containers')}
+            </h2>
+            <span className="text-xs text-[var(--pg-text-secondary)] tabular-nums">
+              {t('hostDetail.containersCount', {
+                running: host.containers_running,
+                total: host.containers_total,
+              })}
+            </span>
+          </div>
+          <span className="text-[11px] text-[var(--pg-text-muted)]">
+            {t('hostDetail.containersHint')}
+          </span>
+        </div>
+
+        {containers.length === 0 ? (
+          <div className="p-8 text-center text-xs text-[var(--pg-text-secondary)]">
+            {t('hostDetail.noContainers')}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[var(--pg-border-subtle)] text-[11px] font-medium text-[var(--pg-text-muted)] bg-[var(--pg-canvas)]/35">
+                  <th className="py-2.5 pl-4 pr-2 whitespace-nowrap">{t('hostDetail.col.container')}</th>
+                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.image')}</th>
+                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.state')}</th>
+                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.cpu')}</th>
+                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.memory')}</th>
+                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.net')}</th>
+                  <th className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">{t('hostDetail.col.pids')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--pg-border-subtle)]">
+                {containers.map((c) => {
+                  const isOpen = selectedCid === c.container_id;
+                  const running = c.state.toLowerCase() === 'running';
+                  return (
+                    <ContainerRowGroup
+                      key={c.container_id}
+                      container={c}
+                      running={running}
+                      isOpen={isOpen}
+                      loadingHistory={loadingContainer && isOpen}
+                      history={isOpen ? containerSeries : []}
+                      includeDate={includeDate}
+                      onToggle={() => setSelectedCid(isOpen ? null : c.container_id)}
+                    />
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      )}
+
+      {showSettings && (
+        <HostSettingsModal
+          host={host}
+          onClose={() => setShowSettings(false)}
+          onUpdated={() => {
+            fetchAll();
+            onHostChanged();
+          }}
+          onDeleted={() => {
+            onHostChanged();
+            onBack();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function formatImageLabel(img: string): string {
+  if (img.startsWith('sha256:') && img.length > 20) {
+    return `${img.slice(0, 17)}…`;
+  }
+  return img;
+}
+
+function ContainerRowGroup({
+  container: c,
+  running,
+  isOpen,
+  loadingHistory,
+  history,
+  includeDate,
+  onToggle,
+}: {
+  container: ContainerMetric;
+  running: boolean;
+  isOpen: boolean;
+  loadingHistory: boolean;
+  history: ContainerMetric[];
+  includeDate: boolean;
+  onToggle: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <>
+      <tr
+        onClick={onToggle}
+        className={`cursor-pointer transition-colors duration-150 ${
+          isOpen ? 'bg-[var(--pg-surface-elevated)]/70' : 'hover:bg-[var(--pg-surface-hover)]'
+        }`}
+      >
+        <td className="py-2.5 pl-4 pr-2">
+          <div className="flex items-center gap-1.5">
+            {isOpen ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--pg-text-muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--pg-text-muted)] shrink-0" />
+            )}
+            <div className="min-w-0">
+              <div
+                title={c.name}
+                className="font-semibold text-[var(--pg-text)] truncate max-w-[155px]"
+              >
+                {c.name}
+              </div>
+              <div className="text-[11px] font-mono text-[var(--pg-text-secondary)] truncate">
+                {c.container_id}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td
+          title={c.image}
+          className="py-2.5 px-2 font-mono text-[11px] text-[var(--pg-text-secondary)] max-w-[140px] truncate"
+        >
+          {formatImageLabel(c.image)}
+        </td>
+        <td className="py-2.5 px-2 whitespace-nowrap">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+              running
+                ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)]'
+                : 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                running ? 'bg-[var(--pg-ok-solid)]' : 'bg-[var(--pg-danger-solid)]'
+              }`}
+            />
+            {c.state}
+          </span>
+          <div className="text-[11px] text-[var(--pg-text-secondary)] mt-0.5 max-w-[115px] truncate" title={c.status_text}>
+            {c.status_text}
+          </div>
+        </td>
+        <td className="py-2.5 px-2 tabular-nums font-medium whitespace-nowrap">
+          {running ? `${c.cpu_pct.toFixed(2)}%` : '—'}
+        </td>
+        <td className="py-2.5 px-2 whitespace-nowrap min-w-[118px]">
+          {running ? (
+            <MetricBar
+              value={c.mem_pct}
+              label={formatBytes(c.mem_used_bytes, 1)}
+              sublabel={c.mem_limit_bytes ? `/ ${formatBytes(c.mem_limit_bytes, 0)}` : undefined}
+              compact
+            />
+          ) : (
+            <span className="text-[var(--pg-text-muted)]">—</span>
+          )}
+        </td>
+        <td className="py-2.5 px-2 tabular-nums text-[11px] font-medium whitespace-nowrap">
+          {running ? (
+            <div className="leading-tight space-y-0.5">
+              <div className="text-[var(--pg-ok)]">↓ {formatBytesRate(c.net_rx_bps)}</div>
+              <div className="text-[var(--pg-info)]">↑ {formatBytesRate(c.net_tx_bps)}</div>
+            </div>
+          ) : (
+            <span className="text-[var(--pg-text-muted)]">—</span>
+          )}
+        </td>
+        <td className="py-2.5 pl-2 pr-4 text-right tabular-nums whitespace-nowrap text-[var(--pg-text-secondary)]">
+          {running ? c.pids : '—'}
+        </td>
+      </tr>
+
+      {isOpen && (
+        <tr>
+          <td colSpan={7} className="p-4 bg-[var(--pg-canvas)]/70">
+            {loadingHistory ? (
+              <div className="py-6 text-center text-xs text-[var(--pg-text-secondary)]">
+                {t('hostDetail.loadingContainer')}
+              </div>
+            ) : (
+              <ChartSyncProvider>
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                  <SyncChart
+                    title={`${c.name} · ${t('hostDetail.series.cpu')}`}
+                    height={140}
+                    minMax={5}
+                    series={[
+                      {
+                        key: 'c_cpu',
+                        label: t('hostDetail.series.cpu'),
+                        color: 'var(--pg-chart-1)',
+                        fill: true,
+                        values: history.map((p) => ({ ts: p.ts, v: p.cpu_pct })),
+                      },
+                    ]}
+                    formatValue={(v) => `${v.toFixed(1)}%`}
+                    includeDate={includeDate}
+                  />
+                  <SyncChart
+                    title={`${c.name} · ${t('hostDetail.series.mem')}`}
+                    height={140}
+                    minMax={16 * 1024 * 1024}
+                    series={[
+                      {
+                        key: 'c_mem',
+                        label: t('hostDetail.series.mem'),
+                        color: 'var(--pg-chart-2)',
+                        fill: true,
+                        values: history.map((p) => ({ ts: p.ts, v: p.mem_used_bytes })),
+                      },
+                    ]}
+                    formatValue={(v) => formatBytes(v, 1)}
+                    includeDate={includeDate}
+                  />
+                  <SyncChart
+                    title={`${c.name} · ${t('hosts.col.network')}`}
+                    height={140}
+                    minMax={1024}
+                    series={[
+                      {
+                        key: 'c_rx',
+                        label: t('hostDetail.series.rx'),
+                        color: 'var(--pg-chart-1)',
+                        fill: true,
+                        values: history.map((p) => ({ ts: p.ts, v: p.net_rx_bps })),
+                      },
+                      {
+                        key: 'c_tx',
+                        label: t('hostDetail.series.tx'),
+                        color: 'var(--pg-chart-2)',
+                        values: history.map((p) => ({ ts: p.ts, v: p.net_tx_bps })),
+                      },
+                    ]}
+                    formatValue={(v) => formatBytesRate(v)}
+                    includeDate={includeDate}
+                  />
+                </div>
+              </ChartSyncProvider>
+            )}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}

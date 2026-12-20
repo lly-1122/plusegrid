@@ -1,0 +1,27 @@
+# Go build & test artifacts
+/bin/
+/dist/
+*.exe
+*.out
+coverage.txt
+
+# Local database & runtime data
+/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

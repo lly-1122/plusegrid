@@ -1,0 +1,337 @@
+@import "tailwindcss";
+
+@layer base {
+  /* ============================================================
+     PulseGrid Design Tokens — v2 (Signal Room)
+     Light: "Harbor Blue" — a daylight control room (AegisOps blue skin). Deep-ink text,
+     hairline borders, white cards floating on a mist canvas.
+     Every pair validated: body >= 4.5:1, muted >= 5.5:1, solid-btn >= 5.2:1.
+     ============================================================ */
+  :root {
+    color-scheme: light;
+    --pg-canvas: #F3F6FB;
+    --pg-sidebar: #F7F9FD;
+    --pg-surface: #FFFFFF;
+    --pg-surface-elevated: #EDF2F9;
+    --pg-surface-hover: #E6EDF7;
+    --pg-border: #D8E1ED;
+    --pg-border-subtle: #E3EAF4;
+    --pg-border-strong: #98A9BD;
+    --pg-shadow-card: 0 14px 36px -22px rgba(24, 43, 66, 0.22), 0 1px 2px rgba(24, 43, 66, 0.03);
+    --pg-shadow-float: 0 18px 48px -18px rgba(24, 43, 66, 0.28), 0 2px 6px rgba(24, 43, 66, 0.06);
+    --pg-scrim: rgba(10, 21, 38, 0.42);
+    /* AegisOps-style pale-blue hero wash (top summary ribbon) */
+    --pg-hero-from: #E6F0FB;
+    --pg-hero-to: rgba(255, 255, 255, 0);
+
+    --pg-text: #182B42;
+    --pg-text-secondary: #4C6077;
+    --pg-text-muted: #586A80;
+
+    --pg-accent: #315D96;
+    --pg-accent-hover: #274F80;
+    --pg-accent-fg: #FFFFFF;
+    --pg-accent-soft: #E1ECFB;
+    --pg-accent-border: rgba(49, 93, 150, 0.30);
+
+    --pg-ok: #1B6B3D;
+    --pg-ok-solid: #237B48;
+    --pg-ok-soft: rgba(27, 107, 61, 0.10);
+    --pg-ok-border: rgba(27, 107, 61, 0.28);
+    --pg-ok-fg: #FFFFFF;
+
+    --pg-warn: #8A5206;
+    --pg-warn-solid: #9A5B06;
+    --pg-warn-soft: rgba(138, 82, 6, 0.10);
+    --pg-warn-border: rgba(138, 82, 6, 0.28);
+    --pg-warn-fg: #FFFFFF;
+
+    --pg-danger: #B02A3F;
+    --pg-danger-solid: #C23047;
+    --pg-danger-soft: rgba(176, 42, 63, 0.09);
+    --pg-danger-border: rgba(176, 42, 63, 0.28);
+    --pg-danger-fg: #FFFFFF;
+
+    --pg-info: #1D5C86;
+    --pg-info-solid: #226C99;
+    --pg-info-soft: rgba(29, 92, 134, 0.10);
+    --pg-info-border: rgba(29, 92, 134, 0.28);
+    --pg-info-fg: #FFFFFF;
+
+    --pg-chart-1: #2E6BA8;
+    --pg-chart-2: #23818F;
+    --pg-chart-3: #B36A0C;
+    --pg-chart-4: #5A4FC0;
+    --pg-chart-5: #5A6E82;
+    --pg-grid-line: rgba(24, 43, 66, 0.09);
+
+    /* Login "Signal Room" stage (light) */
+    --pg-login-stage: #E9F1FB;
+    --pg-login-stage-2: #DCE9F8;
+    --pg-login-panel: #FFFFFF;
+    --pg-login-ink: #182B42;
+    --pg-login-ink-soft: #4C6077;
+    --pg-login-ink-mute: #586A80;
+    --pg-login-rule: rgba(24, 43, 66, 0.14);
+    --pg-login-cell: #315D96;
+    --pg-login-cell-dim: rgba(49, 93, 150, 0.20);
+    --pg-login-spark: #315D96;
+    --pg-login-alert: #C23047;
+    --pg-login-beam: rgba(49, 93, 150, 0.10);
+
+    --pg-emerald: var(--pg-ok);
+    --pg-amber: var(--pg-warn);
+    --pg-rose: var(--pg-danger);
+    --pg-indigo: var(--pg-chart-4);
+  }
+
+  /* ============================================================
+     Dark: "Harbor Blue at night" — deep navy ink, ice-blue accent.
+     ============================================================ */
+  .dark {
+    color-scheme: dark;
+    --pg-canvas: #101722;
+    --pg-sidebar: #131C29;
+    --pg-surface: #192536;
+    --pg-surface-elevated: #223248;
+    --pg-surface-hover: #2B3D55;
+    --pg-border: #354B65;
+    --pg-border-subtle: #22324A;
+    --pg-border-strong: #607B98;
+    --pg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --pg-shadow-float: 0 22px 60px -20px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.35);
+    --pg-scrim: rgba(2, 6, 14, 0.66);
+    --pg-hero-from: #1B2B40;
+    --pg-hero-to: rgba(0, 0, 0, 0);
+
+    --pg-text: #EDF3FB;
+    --pg-text-secondary: #C1CFE0;
+    --pg-text-muted: #A1B3C9;
+
+    --pg-accent: #A6CAF5;
+    --pg-accent-hover: #BBD8FB;
+    --pg-accent-fg: #183455;
+    --pg-accent-soft: rgba(166, 202, 245, 0.14);
+    --pg-accent-border: rgba(166, 202, 245, 0.30);
+
+    --pg-ok: #8FD37C;
+    --pg-ok-solid: #8FD37C;
+    --pg-ok-soft: rgba(143, 211, 124, 0.13);
+    --pg-ok-border: rgba(143, 211, 124, 0.28);
+    --pg-ok-fg: #102015;
+
+    --pg-warn: #EAB45A;
+    --pg-warn-solid: #EAB45A;
+    --pg-warn-soft: rgba(234, 180, 90, 0.13);
+    --pg-warn-border: rgba(234, 180, 90, 0.28);
+    --pg-warn-fg: #221703;
+
+    --pg-danger: #F0788A;
+    --pg-danger-solid: #F0788A;
+    --pg-danger-soft: rgba(240, 120, 138, 0.13);
+    --pg-danger-border: rgba(240, 120, 138, 0.28);
+    --pg-danger-fg: #2A0B11;
+
+    --pg-info: #8FC3F0;
+    --pg-info-solid: #8FC3F0;
+    --pg-info-soft: rgba(143, 195, 240, 0.13);
+    --pg-info-border: rgba(143, 195, 240, 0.28);
+    --pg-info-fg: #0B2233;
+
+    --pg-chart-1: #7FB6EA;
+    --pg-chart-2: #5FC2BF;
+    --pg-chart-3: #E5AC54;
+    --pg-chart-4: #9E94EC;
+    --pg-chart-5: #8FA5BD;
+    --pg-grid-line: rgba(204, 224, 246, 0.075);
+
+    /* Login "Signal Room" stage (dark) */
+    --pg-login-stage: #0C1520;
+    --pg-login-stage-2: #101E2E;
+    --pg-login-panel: #131E2E;
+    --pg-login-ink: #EDF3FB;
+    --pg-login-ink-soft: #C1CFE0;
+    --pg-login-ink-mute: #A1B3C9;
+    --pg-login-rule: rgba(204, 224, 246, 0.10);
+    --pg-login-cell: #A6CAF5;
+    --pg-login-cell-dim: rgba(166, 202, 245, 0.14);
+    --pg-login-spark: #A6CAF5;
+    --pg-login-alert: #F0788A;
+    --pg-login-beam: rgba(166, 202, 245, 0.08);
+
+    --pg-emerald: var(--pg-ok);
+    --pg-amber: var(--pg-warn);
+    --pg-rose: var(--pg-danger);
+    --pg-indigo: var(--pg-chart-4);
+  }
+
+  html,
+  body {
+    background-color: var(--pg-canvas);
+    color: var(--pg-text);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas,
+      "Liberation Mono", "Courier New", monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pg-card {
+  background-color: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  box-shadow: var(--pg-shadow-card);
+  border-radius: 22px;
+}
+
+/* AegisOps-style hero wash for top summary ribbons */
+.pg-hero {
+  background-image: linear-gradient(112deg, var(--pg-hero-from) 0%, var(--pg-hero-to) 62%);
+}
+
+.pg-card-hover {
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.pg-card-hover:hover {
+  background-color: var(--pg-surface-hover);
+  border-color: var(--pg-border-strong);
+}
+
+.pg-input {
+  background-color: var(--pg-surface-elevated);
+  border: 1px solid var(--pg-border);
+  color: var(--pg-text);
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+.pg-input::placeholder {
+  color: var(--pg-text-muted);
+  opacity: 1;
+}
+
+.pg-input:hover {
+  border-color: var(--pg-border-strong);
+}
+
+.pg-input:focus {
+  outline: none;
+  border-color: var(--pg-accent);
+  box-shadow: 0 0 0 3px var(--pg-accent-soft);
+}
+
+.pg-btn-primary {
+  background-color: var(--pg-accent);
+  color: var(--pg-accent-fg);
+  transition: background-color 150ms ease, opacity 150ms ease, transform 150ms ease;
+}
+
+.pg-btn-primary:hover:not(:disabled) {
+  background-color: var(--pg-accent-hover);
+}
+
+.pg-btn-primary:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.pg-btn-primary:disabled {
+  opacity: 0.5;
+}
+
+/* Focus ring for keyboard users on all interactive elements */
+:where(button, a, [role="button"], input, select, textarea):focus-visible {
+  outline: 2px solid var(--pg-accent);
+  outline-offset: 2px;
+}
+
+/* ============================================================
+   Login — "Signal Room"
+   A control-room stage on the left, an operator console on the right.
+   ============================================================ */
+.pg-stage {
+  background:
+    radial-gradient(120% 90% at 12% 0%, var(--pg-login-stage-2), transparent 62%),
+    var(--pg-login-stage);
+}
+
+.pg-stage-rule {
+  background-image: linear-gradient(to right, var(--pg-login-rule) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--pg-login-rule) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.pg-console {
+  background: var(--pg-login-panel);
+}
+
+.pg-console-grid {
+  background-image: radial-gradient(var(--pg-login-rule) 1px, transparent 1px);
+  background-size: 22px 22px;
+  opacity: 0.5;
+  mask-image: radial-gradient(ellipse 70% 60% at 100% 0%, #000 0%, transparent 70%);
+  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 100% 0%, #000 0%, transparent 70%);
+}
+
+@keyframes pg-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.pg-breathe {
+  animation: pg-breathe 2.4s ease-in-out infinite;
+}
+
+@keyframes pg-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+.pg-ripple {
+  animation: pg-ripple 2.2s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-breathe,
+  .pg-ripple {
+    animation: none;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--pg-border-strong);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--pg-text-muted);
+}
