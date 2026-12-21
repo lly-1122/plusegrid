@@ -5,7 +5,7 @@ import { useI18n } from '../i18n';
 export function RoadmapPage({
   tab: _tab,
 }: {
-  tab: Exclude<NavTab, 'hosts' | 'network' | 'monitors' | 'incidents'>;
+  tab: Exclude<NavTab, 'overview' | 'hosts' | 'network' | 'monitors' | 'incidents'>;
 }) {
   const { t } = useI18n();
   const items = [

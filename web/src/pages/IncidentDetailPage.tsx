@@ -19,6 +19,7 @@ interface IncidentDetailPageProps {
   incidentId: string;
   liveTick: number;
   activeSilences: Silence[];
+  networkDeviceIds: Set<string>;
   onBack: () => void;
   onSelectHost: (id: string) => void;
   onSelectMonitor: (id: string) => void;
@@ -29,6 +30,7 @@ export function IncidentDetailPage({
   incidentId,
   liveTick,
   activeSilences,
+  networkDeviceIds,
   onBack,
   onSelectHost,
   onSelectMonitor,
@@ -137,7 +139,8 @@ export function IncidentDetailPage({
   }
 
   const { incident: inc, events } = detail;
-  const { title: localizedTitle, summary: localizedSummary } = localizeIncidentText(inc, locale);
+  const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
+  const { title: localizedTitle, summary: localizedSummary } = localizeIncidentText(inc, locale, isNet);
   const localizedRule = inc.rule_name ? localizeRuleNameString(inc.rule_name, locale) : '—';
 
   const muteEntityType = inc.entity_type === 'container' ? 'host' : inc.entity_type;
@@ -239,7 +242,11 @@ export function IncidentDetailPage({
             onClick={jumpToEntity}
             className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
           >
-            {inc.entity_type === 'probe' ? t('incDetail.inspectMonitor') : t('incDetail.inspectHost')}
+            {inc.entity_type === 'probe'
+              ? t('incDetail.inspectMonitor')
+              : isNet
+                ? t('incDetail.inspectNetwork')
+                : t('incDetail.inspectHost')}
             <ExternalLink className="w-3.5 h-3.5" />
           </button>
 

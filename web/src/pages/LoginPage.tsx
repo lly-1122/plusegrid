@@ -1,5 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Activity, ArrowRight, Eye, EyeOff, Lock, Moon, Pause, Play, Sun, User as UserIcon } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  ArrowRight,
+  CheckCircle2,
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  Lock,
+  Moon,
+  Sun,
+  User as UserIcon,
+} from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useI18n } from '../i18n';
 
@@ -9,205 +20,191 @@ interface LoginPageProps {
   onSuccess: () => void;
 }
 
-const MOTION_KEY = 'pg_login_motion';
-
-/**
- * Signal Room — a grid of node cells that a pulse wavefront sweeps across.
- * When the wave passes a cell it flares; the flare decays over a few frames.
- * A rare amber/rose cell marks an alert that resolves itself.
- * Pure 2D canvas, 30fps capped, paused when hidden, static frame when
- * `active` is false (manual pause button) or prefers-reduced-motion is on.
- * All colours come from CSS variables.
- */
-function SignalCanvas({ theme, active }: { theme: 'dark' | 'light'; active: boolean }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const themeRef = useRef(theme);
-  themeRef.current = theme;
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const animate = active && !reducedMotion;
-    let rafId = 0;
-    let width = 0;
-    let height = 0;
-    let cols = 0;
-    let rows = 0;
-    let cell = 22;
-    let lastFrame = 0;
-    let phase = 0;
-    let paused = false;
-    let alertCol = -1;
-    let alertRow = -1;
-    let alertLife = 0;
-    let alertCooldown = 2.5;
-
-    const readColors = () => {
-      const cs = getComputedStyle(document.documentElement);
-      return {
-        cell: cs.getPropertyValue('--pg-login-cell').trim() || '#315D96',
-        dim: cs.getPropertyValue('--pg-login-cell-dim').trim() || 'rgba(49,93,150,0.2)',
-        alert: cs.getPropertyValue('--pg-login-alert').trim() || '#C23047',
-        beam: cs.getPropertyValue('--pg-login-beam').trim() || 'rgba(49,93,150,0.1)',
-        ink: cs.getPropertyValue('--pg-login-ink').trim() || '#182B42',
-      };
-    };
-    let colors = readColors();
-
-    const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      width = Math.max(1, rect.width);
-      height = Math.max(1, rect.height);
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      cell = width < 520 ? 18 : 22;
-      cols = Math.ceil(width / cell) + 1;
-      rows = Math.ceil(height / cell) + 1;
-      colors = readColors();
-    };
-
-    const draw = () => {
-      ctx.clearRect(0, 0, width, height);
-      const isDark = themeRef.current === 'dark';
-
-      // Diagonal wavefront position, wraps through the grid.
-      const span = cols + rows + 10;
-      const front = (phase % 1) * span;
-
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const x = c * cell + cell / 2;
-          const y = r * cell + cell / 2;
-          // Distance behind the diagonal front (cells ahead are dim).
-          const d = front - (c + r * 0.72);
-          let glow = 0;
-          if (d >= 0 && d < 8) glow = Math.pow(1 - d / 8, 2.1);
-          else if (d >= 8 && d < 20) glow = Math.pow(1 - (d - 8) / 12, 3) * 0.42;
-
-          const isAlert = c === alertCol && r === alertRow && alertLife > 0;
-          const baseAlpha = isDark ? 0.13 : 0.17;
-          const size = 4.2 + glow * 4.2;
-
-          // Dim base cell
-          ctx.fillStyle = colors.dim;
-          ctx.globalAlpha = baseAlpha + glow * 0.6;
-          roundRect(ctx, x - size / 2, y - size / 2, size, size, 1.6);
-          ctx.fill();
-
-          // Bright core when the wave hits
-          if (glow > 0.03) {
-            ctx.fillStyle = colors.cell;
-            ctx.globalAlpha = Math.min(0.95, glow * 1.2);
-            roundRect(ctx, x - size / 2, y - size / 2, size, size, 1.6);
-            ctx.fill();
-          }
-
-          if (isAlert) {
-            ctx.fillStyle = colors.alert;
-            ctx.globalAlpha = Math.min(0.95, alertLife);
-            const s = 4 + alertLife * 4;
-            roundRect(ctx, x - s / 2, y - s / 2, s, s, 2);
-            ctx.fill();
-            // Halo
-            ctx.globalAlpha = alertLife * 0.28;
-            ctx.beginPath();
-            ctx.arc(x, y, 10 + (1 - alertLife) * 12, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-
-      // Soft beam trail behind the front
-      ctx.globalAlpha = 1;
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, 'transparent');
-      grad.addColorStop(Math.max(0, Math.min(1, (front / span) * 0.85)), colors.beam);
-      grad.addColorStop(1, 'transparent');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-      ctx.globalAlpha = 1;
-    };
-
-    const step = (dt: number) => {
-      // One sweep every ~9 seconds.
-      phase += dt / 9000;
-      if (alertLife > 0) {
-        alertLife -= dt / 1400;
-        if (alertLife <= 0) {
-          alertLife = 0;
-          alertCooldown = 2.2 + Math.random() * 3.5;
-        }
-      } else {
-        alertCooldown -= dt / 1000;
-        if (alertCooldown <= 0) {
-          alertCol = 2 + Math.floor(Math.random() * Math.max(1, cols - 4));
-          alertRow = 2 + Math.floor(Math.random() * Math.max(1, rows - 4));
-          alertLife = 1;
-        }
-      }
-    };
-
-    const render = (ts: number) => {
-      if (paused) return;
-      if (lastFrame && ts - lastFrame < 33) {
-        rafId = window.requestAnimationFrame(render);
-        return;
-      }
-      const dt = lastFrame ? Math.min(100, ts - lastFrame) : 33;
-      lastFrame = ts;
-      step(dt);
-      draw();
-      rafId = window.requestAnimationFrame(render);
-    };
-
-    const onVisibility = () => {
-      paused = document.hidden;
-      if (!paused && animate) {
-        lastFrame = 0;
-        rafId = window.requestAnimationFrame(render);
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-
-    resize();
-    const ro = new ResizeObserver(() => {
-      resize();
-      if (!animate) draw();
-    });
-    ro.observe(canvas);
-
-    if (animate) {
-      rafId = window.requestAnimationFrame(render);
-    } else {
-      phase = 0.42;
-      draw();
-    }
-
-    return () => {
-      ro.disconnect();
-      document.removeEventListener('visibilitychange', onVisibility);
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [theme, active]);
-
-  return <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" />;
+function bezier(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = Math.max(18, (x2 - x1) * 0.52);
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 }
 
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  const rr = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
-  ctx.closePath();
+function LoginTopologyPreview({ reducedMotion }: { reducedMotion: boolean }) {
+  const { t } = useI18n();
+  const [simAlert, setSimAlert] = useState(false);
+
+  // Subtle self-healing pulse every ~12s (disabled when prefers-reduced-motion is active)
+  useEffect(() => {
+    if (reducedMotion) {
+      setSimAlert(false);
+      return;
+    }
+    let resetTimer = 0;
+    const cycle = () => {
+      setSimAlert(true);
+      resetTimer = window.setTimeout(() => setSimAlert(false), 2800);
+    };
+    const initialTimer = window.setTimeout(cycle, 5500);
+    const interval = window.setInterval(cycle, 13000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearTimeout(resetTimer);
+      window.clearInterval(interval);
+    };
+  }, [reducedMotion]);
+
+  const wan = { x: 6, y: 74, w: 122, h: 62 };
+  const gw = { x: 156, y: 74, w: 126, h: 62 };
+  const ap = { x: 312, y: 20, w: 126, h: 60 };
+  const host = { x: 312, y: 128, w: 126, h: 60 };
+  const probe = { x: 468, y: 128, w: 132, h: 60 };
+
+  const pWanGw = bezier(wan.x + wan.w, wan.y + wan.h / 2, gw.x, gw.y + gw.h / 2);
+  const pGwAp = bezier(gw.x + gw.w, gw.y + gw.h / 2, ap.x, ap.y + ap.h / 2);
+  const pGwHost = bezier(gw.x + gw.w, gw.y + gw.h / 2, host.x, host.y + host.h / 2);
+  const pHostProbe = bezier(host.x + host.w, host.y + host.h / 2, probe.x, probe.y + probe.h / 2);
+
+  const nodes = [
+    {
+      id: 'wan',
+      ...wan,
+      title: t('login.topo.wan'),
+      sub: t('login.topo.wanSub'),
+      warn: false,
+    },
+    {
+      id: 'gw',
+      ...gw,
+      title: t('login.topo.gw'),
+      sub: t('login.topo.gwSub'),
+      warn: simAlert,
+    },
+    {
+      id: 'ap',
+      ...ap,
+      title: t('login.topo.ap'),
+      sub: t('login.topo.apSub'),
+      warn: false,
+    },
+    {
+      id: 'host',
+      ...host,
+      title: t('login.topo.host'),
+      sub: t('login.topo.hostSub'),
+      warn: false,
+    },
+    {
+      id: 'probe',
+      ...probe,
+      title: t('login.topo.probe'),
+      sub: t('login.topo.probeSub'),
+      warn: false,
+    },
+  ];
+
+  const edges = [
+    { id: 'e1', d: pWanGw, dur: 3.4, delay: 0, warn: simAlert },
+    { id: 'e2', d: pGwAp, dur: 4.0, delay: 0.7, warn: false },
+    { id: 'e3', d: pGwHost, dur: 3.7, delay: 1.1, warn: simAlert },
+    { id: 'e4', d: pHostProbe, dur: 4.2, delay: 1.8, warn: false },
+  ];
+
+  return (
+    <div className="rounded-2xl border border-[var(--pg-border)] bg-[var(--pg-surface)]/90 shadow-sm overflow-hidden">
+      <div className="px-4 py-2.5 border-b border-[var(--pg-border-subtle)] flex items-center justify-between gap-2 text-[11px]">
+        <span className="font-medium text-[var(--pg-text-secondary)]">{t('login.topo.caption')}</span>
+        <span className="inline-flex items-center gap-1.5 font-mono text-[var(--pg-ok)] whitespace-nowrap">
+          <span className={`w-1.5 h-1.5 rounded-full bg-[var(--pg-ok-solid)] ${reducedMotion ? '' : 'pg-breathe'}`} />
+          {t('layout.live')}
+        </span>
+      </div>
+
+      <div className="px-3.5 py-4">
+        <svg viewBox="0 0 606 206" className="w-full h-auto block select-none" aria-hidden="true">
+          {/* Column micro labels */}
+          <text x={8} y={12} fontSize={8.5} fontWeight={600} letterSpacing="0.06em" fill="var(--pg-text-muted)">
+            {t('overview.topo.colIngress')}
+          </text>
+          <text x={158} y={12} fontSize={8.5} fontWeight={600} letterSpacing="0.06em" fill="var(--pg-text-muted)">
+            {t('overview.topo.colNetwork')}
+          </text>
+          <text x={314} y={12} fontSize={8.5} fontWeight={600} letterSpacing="0.06em" fill="var(--pg-text-muted)">
+            {t('overview.topo.colEdge')}
+          </text>
+          <text x={470} y={12} fontSize={8.5} fontWeight={600} letterSpacing="0.06em" fill="var(--pg-text-muted)">
+            {t('overview.topo.colService')}
+          </text>
+
+          {/* Edges & signal pulses */}
+          {edges.map((e) => (
+            <g key={e.id}>
+              <path
+                d={e.d}
+                fill="none"
+                stroke={e.warn ? 'var(--pg-warn)' : 'var(--pg-border-strong)'}
+                strokeWidth={1.4}
+                strokeOpacity={e.warn ? 0.85 : 0.72}
+                style={{ transition: 'stroke 300ms ease' }}
+              />
+              {!reducedMotion && (
+                <circle r={2.5} fill={e.warn ? 'var(--pg-warn-solid)' : 'var(--pg-accent)'} opacity={0.9}>
+                  <animateMotion dur={`${e.dur}s`} begin={`${e.delay}s`} repeatCount="indefinite" path={e.d} />
+                </circle>
+              )}
+            </g>
+          ))}
+
+          {/* Topology nodes */}
+          {nodes.map((n) => (
+            <g key={n.id}>
+              <rect
+                x={n.x}
+                y={n.y}
+                width={n.w}
+                height={n.h}
+                rx={11}
+                fill="var(--pg-surface-elevated)"
+                stroke={n.warn ? 'var(--pg-warn-border)' : 'var(--pg-border)'}
+                strokeWidth={n.warn ? 1.5 : 1}
+                style={{ transition: 'stroke 300ms ease' }}
+              />
+              <circle
+                cx={n.x + 13}
+                cy={n.y + 20}
+                r={3.5}
+                fill={n.warn ? 'var(--pg-warn-solid)' : 'var(--pg-ok-solid)'}
+                style={{ transition: 'fill 300ms ease' }}
+              />
+              <text x={n.x + 23} y={n.y + 24} fontSize={11} fontWeight={600} fill="var(--pg-text)">
+                {n.title}
+              </text>
+              <text
+                x={n.x + 11}
+                y={n.y + 44}
+                fontSize={9.2}
+                fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+                fill={n.warn ? 'var(--pg-warn)' : 'var(--pg-text-muted)'}
+              >
+                {n.sub}
+              </text>
+            </g>
+          ))}
+        </svg>
+      </div>
+
+      {/* Quiet status ticker bar */}
+      <div
+        className={`px-4 py-2 border-t border-[var(--pg-border-subtle)] flex items-center gap-2 text-[11px] transition-colors duration-300 ${
+          simAlert
+            ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
+            : 'bg-[var(--pg-sidebar)] text-[var(--pg-text-secondary)]'
+        }`}
+      >
+        {simAlert ? (
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+        ) : (
+          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--pg-ok)] shrink-0" />
+        )}
+        <span className="truncate">{simAlert ? t('login.topo.eventWarn') : t('login.topo.eventOk')}</span>
+      </div>
+    </div>
+  );
 }
 
 export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
@@ -218,27 +215,15 @@ export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [focused, setFocused] = useState<'user' | 'pass' | null>(null);
-  const [motion, setMotion] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(MOTION_KEY);
-      if (saved === '0') return false;
-      if (saved === '1') return true;
-      return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    } catch {
-      return true;
-    }
-  });
+  const [reducedMotion, setReducedMotion] = useState(false);
 
-  const toggleMotion = () =>
-    setMotion((v) => {
-      const next = !v;
-      try {
-        localStorage.setItem(MOTION_KEY, next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -259,58 +244,116 @@ export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col relative overflow-hidden bg-[var(--pg-canvas)] text-[var(--pg-text)]">
-      {/* Signal Room pulse-grid backdrop (manually pausable) */}
-      <SignalCanvas theme={theme} active={motion} />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-        style={{ background: 'radial-gradient(ellipse 52% 40% at 50% 36%, var(--pg-accent-soft), transparent 70%)' }}
-      />
+    <div className="min-h-screen w-full grid grid-cols-1 lg:grid-cols-[minmax(0,1.38fr)_minmax(380px,1fr)] bg-[var(--pg-canvas)] text-[var(--pg-text)]">
+      {/* Left Stage (~58%): Brand + Request-Path Topology */}
+      <section className="pg-stage relative overflow-hidden flex flex-col justify-between px-6 py-7 sm:px-10 sm:py-9 xl:px-14 xl:py-11">
+        {/* Subtle masked grid background */}
+        <div
+          aria-hidden="true"
+          className="pg-stage-rule pointer-events-none absolute inset-0 opacity-60"
+          style={{
+            maskImage: 'radial-gradient(ellipse 85% 75% at 45% 45%, #000 30%, transparent 100%)',
+            WebkitMaskImage: 'radial-gradient(ellipse 85% 75% at 45% 45%, #000 30%, transparent 100%)',
+          }}
+        />
 
-      {/* Top-right controls */}
-      <div className="absolute top-5 right-5 z-20 flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={toggleMotion}
-          aria-pressed={!motion}
-          className="px-2.5 py-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[11.5px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:border-[var(--pg-border-strong)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 whitespace-nowrap flex items-center gap-1.5"
-        >
-          {motion ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-          {motion ? t('login.motionPause') : t('login.motionPlay')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}
-          className="px-2.5 py-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[11.5px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:border-[var(--pg-border-strong)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 whitespace-nowrap"
-        >
-          {locale === 'zh-CN' ? 'EN' : '中文'}
-        </button>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          title={t('layout.toggleTheme')}
-          aria-label={t('layout.toggleTheme')}
-          className="p-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:border-[var(--pg-border-strong)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
-        >
-          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
-      </div>
-
-      {/* Centered console login */}
-      <div className="relative z-10 flex-1 flex items-center justify-center px-4 py-10">
-        <div className="w-full max-w-[400px]">
-          <div className="flex flex-col items-center mb-6">
-            <div className="w-11 h-11 rounded-[14px] bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] flex items-center justify-center text-[var(--pg-accent)]">
-              <Activity className="w-5 h-5" strokeWidth={2.2} />
+        {/* Brand header */}
+        <div className="relative z-10 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-[11px] bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] flex items-center justify-center text-[var(--pg-accent)]">
+              <Activity className="w-4.5 h-4.5" strokeWidth={2.2} />
             </div>
-            <h1 className="mt-3 text-[22px] font-semibold tracking-tight leading-none text-[var(--pg-text)]">
-              PulseGrid
-            </h1>
-            <p className="mt-1.5 text-[12px] text-[var(--pg-text-secondary)]">{t('login.subtitle')}</p>
+            <div>
+              <div className="text-[15px] font-semibold tracking-tight leading-none text-[var(--pg-login-ink)]">
+                PulseGrid
+              </div>
+              <div className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--pg-login-ink-mute)] mt-1">
+                {t('login.kicker')}
+              </div>
+            </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="pg-card p-6 sm:p-7 space-y-4">
+          {/* Mobile-only theme & language toggle */}
+          <div className="flex lg:hidden items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}
+              className="px-2.5 py-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[11.5px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150 whitespace-nowrap"
+            >
+              {locale === 'zh-CN' ? 'EN' : '中文'}
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              title={t('layout.toggleTheme')}
+              aria-label={t('layout.toggleTheme')}
+              className="p-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Center copy + shared request-path topology */}
+        <div className="relative z-10 my-7 lg:my-0 max-w-[590px] w-full space-y-6">
+          <div className="space-y-3">
+            <h1 className="text-[26px] sm:text-[31px] xl:text-[34px] font-semibold tracking-tight leading-[1.2] text-[var(--pg-login-ink)] whitespace-pre-line">
+              {t('login.headline')}
+            </h1>
+            <p className="text-[13.5px] leading-relaxed text-[var(--pg-login-ink-soft)] max-w-[490px]">
+              {t('login.lede')}
+            </p>
+          </div>
+
+          <div className="hidden sm:block">
+            <LoginTopologyPreview reducedMotion={reducedMotion} />
+          </div>
+        </div>
+
+        {/* Quiet footer colophon */}
+        <div className="relative z-10 hidden lg:flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--pg-login-ink-mute)]">
+          <span>{t('login.stageMeta')}</span>
+          <span aria-hidden="true">·</span>
+          <span>{t('login.fact.stream')}</span>
+          <span aria-hidden="true">·</span>
+          <span>{t('login.fact.local')}</span>
+        </div>
+      </section>
+
+      {/* Right Panel (~42%): Solid Operator Sign-in Console */}
+      <section className="pg-console relative border-t lg:border-t-0 lg:border-l border-[var(--pg-border)] flex flex-col justify-between px-6 py-8 sm:px-10 sm:py-9">
+        {/* Desktop top-right minimal utility cluster */}
+        <div className="hidden lg:flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}
+            className="px-2.5 py-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[11.5px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:border-[var(--pg-border-strong)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 whitespace-nowrap"
+          >
+            {locale === 'zh-CN' ? 'EN' : '中文'}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={t('layout.toggleTheme')}
+            aria-label={t('layout.toggleTheme')}
+            className="p-1.5 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:border-[var(--pg-border-strong)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
+          >
+            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+
+        {/* Centered solid sign-in form */}
+        <div className="w-full max-w-[348px] mx-auto my-auto py-4">
+          <div className="mb-6">
+            <h2 className="text-[20px] font-semibold tracking-tight text-[var(--pg-text)]">
+              {t('login.welcome')}
+            </h2>
+            <p className="mt-1.5 text-[12.5px] text-[var(--pg-text-secondary)]">
+              {t('login.welcomeHint')}
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-4">
             {error && (
               <div
                 role="alert"
@@ -321,7 +364,10 @@ export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
             )}
 
             <div>
-              <label htmlFor="pg-login-user" className="block text-[12px] font-medium text-[var(--pg-text-secondary)] mb-1.5">
+              <label
+                htmlFor="pg-login-user"
+                className="block text-[12px] font-medium text-[var(--pg-text-secondary)] mb-1.5"
+              >
                 {t('login.username')}
               </label>
               <div className="relative">
@@ -345,7 +391,10 @@ export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
             </div>
 
             <div>
-              <label htmlFor="pg-login-pass" className="block text-[12px] font-medium text-[var(--pg-text-secondary)] mb-1.5">
+              <label
+                htmlFor="pg-login-pass"
+                className="block text-[12px] font-medium text-[var(--pg-text-secondary)] mb-1.5"
+              >
                 {t('login.password')}
               </label>
               <div className="relative">
@@ -384,13 +433,20 @@ export function LoginPage({ theme, onToggleTheme, onSuccess }: LoginPageProps) {
               className="pg-btn-primary w-full py-2.5 rounded-[10px] text-[13.5px] font-semibold flex items-center justify-center gap-2 whitespace-nowrap mt-2 group"
             >
               {loading ? t('login.signingIn') : t('login.signIn')}
-              {!loading && <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />}
+              {!loading && (
+                <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
+              )}
             </button>
           </form>
 
-          <p className="mt-4 text-center text-[11px] text-[var(--pg-text-muted)]">{t('login.sessionNote')}</p>
+          <p className="mt-5 text-[11.5px] text-[var(--pg-text-muted)] leading-relaxed">
+            {t('login.sessionNote')}
+          </p>
         </div>
-      </div>
+
+        {/* Spacer for balanced vertical alignment */}
+        <div className="hidden lg:block h-7" aria-hidden="true" />
+      </section>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useLayoutEffect, useId, useMemo, useRef, useState } from 'react';
 import { formatClock } from '../api/client';
 import { useI18n } from '../i18n';
 
@@ -99,22 +99,27 @@ export function SyncChart({
   const sync = useContext(ChartSyncContext);
   const gradPrefix = useId().replace(/:/g, '');
   const containerRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(480);
+  const [width, setWidth] = useState(320);
   const [localHoverTs, setLocalHoverTs] = useState<number | null>(null);
   const dragOriginRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const measure = () => {
+      const w = Math.floor(el.getBoundingClientRect().width);
+      if (w > 80) setWidth((prev) => (prev === w ? prev : w));
+    };
+    measure();
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width;
-      if (w && w > 80) setWidth(Math.floor(w));
+      const w = Math.floor(entries[0]?.contentRect.width ?? 0);
+      if (w > 80) setWidth((prev) => (prev === w ? prev : w));
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  const pad = { top: 10, right: 12, bottom: 24, left: 54 };
+  const pad = { top: 10, right: 16, bottom: 24, left: 54 };
   const plotW = Math.max(40, width - pad.left - pad.right);
   const plotH = Math.max(40, height - pad.top - pad.bottom);
 
@@ -226,7 +231,7 @@ export function SyncChart({
   const hoverX = hoverPointTs !== null ? xOf(hoverPointTs) : null;
 
   return (
-    <div className="pg-card rounded-2xl p-4 select-none">
+    <div className="pg-card rounded-2xl p-4 select-none min-w-0 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <div className="flex items-baseline gap-2 min-w-0">
           <h3 className="text-[13px] font-semibold text-[var(--pg-text)]">
@@ -260,7 +265,7 @@ export function SyncChart({
         </div>
       </div>
 
-      <div ref={containerRef} className="w-full">
+      <div ref={containerRef} className="w-full min-w-0 overflow-hidden">
         {primary.length === 0 ? (
           <div
             style={{ height }}
@@ -272,7 +277,8 @@ export function SyncChart({
           <svg
             width={width}
             height={height}
-            className={onBrushRange ? 'cursor-crosshair block overflow-visible' : 'block overflow-visible'}
+            viewBox={`0 0 ${width} ${height}`}
+            className={onBrushRange ? 'cursor-crosshair block w-full max-w-full' : 'block w-full max-w-full'}
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}

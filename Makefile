@@ -1,6 +1,6 @@
-.PHONY: all build-web build-server build-agent test vet clean
+.PHONY: all build-web build-server build-agent build-agent-linux-amd64 build-agent-linux-arm64 build-agent-windows-amd64 test vet clean
 
-VERSION ?= v0.3.0-phase4
+VERSION ?= v1.0.0
 LDFLAGS := -s -w -X github.com/pulsegrid/pulsegrid/internal/version.Version=$(VERSION)
 
 all: build-web build-server build-agent
@@ -11,16 +11,19 @@ build-web:
 	cp -r web/dist/* internal/webui/dist/
 
 build-server:
-	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o bin/pulsegrid-server ./cmd/pulsegrid-server
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/pulsegrid-server ./cmd/pulsegrid-server
 
 build-agent:
-	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent ./cmd/pulsegrid-agent
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent ./cmd/pulsegrid-agent
 
 build-agent-linux-amd64:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent-linux-amd64 ./cmd/pulsegrid-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent-linux-amd64 ./cmd/pulsegrid-agent
 
 build-agent-linux-arm64:
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent-linux-arm64 ./cmd/pulsegrid-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent-linux-arm64 ./cmd/pulsegrid-agent
+
+build-agent-windows-amd64:
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/pulsegrid-agent-windows-amd64.exe ./cmd/pulsegrid-agent
 
 test:
 	go vet ./...

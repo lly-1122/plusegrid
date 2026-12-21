@@ -330,8 +330,8 @@ export function HostDetailPage({
 
   return (
     <div className="max-w-[1360px] mx-auto space-y-5">
-      {/* Breadcrumb */}
-      <div className="flex items-center gap-1.5 text-xs text-[var(--pg-text-muted)]">
+      {/* Mobile Breadcrumb (desktop header shows global breadcrumb) */}
+      <div className="flex lg:hidden items-center gap-1.5 text-xs text-[var(--pg-text-muted)]">
         <button
           type="button"
           onClick={onBack}
@@ -434,7 +434,7 @@ export function HostDetailPage({
             onClick={() => setShowSettings(true)}
             className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
           >
-            <Settings className="w-3.5 h-3.5" /> {t('hostDetail.settings')}
+            <Settings className="w-3.5 h-3.5" /> {isPromHost ? t('hostDetail.deviceSettings') : t('hostDetail.settings')}
           </button>
         </div>
       </div>
@@ -450,7 +450,7 @@ export function HostDetailPage({
         return (
           <div className="space-y-1.5">
             {hostIncs.map((inc) => {
-              const loc = localizeIncidentText(inc, locale);
+              const loc = localizeIncidentText(inc, locale, isPromHost);
               return (
                 <button
                   key={inc.id}

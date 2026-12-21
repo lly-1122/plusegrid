@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { AddHostModal } from './components/AddHostModal';
 import { ExportReportModal } from './components/ExportReportModal';
-import { Layout, type NavTab } from './components/Layout';
+import { Layout, type BreadcrumbItem, type NavTab, type PrimaryAction } from './components/Layout';
 import { MonitorFormModal } from './components/MonitorFormModal';
 import { useI18n } from './i18n';
 import { HostDetailPage } from './pages/HostDetailPage';
@@ -13,6 +13,7 @@ import { LoginPage } from './pages/LoginPage';
 import { MonitorDetailPage } from './pages/MonitorDetailPage';
 import { MonitorsPage } from './pages/MonitorsPage';
 import { NetworkPage } from './pages/NetworkPage';
+import { OverviewPage } from './pages/OverviewPage';
 import { RoadmapPage } from './pages/RoadmapPage';
 import type {
   AuthMeResponse,
@@ -113,11 +114,12 @@ function parseRouteFromPath(): {
   if (incMatch) {
     return { tab: 'incidents', hostId: null, monitorId: null, incidentId: decodeURIComponent(incMatch[1]) };
   }
+  if (path === '/hosts') return { tab: 'hosts', hostId: null, monitorId: null, incidentId: null };
   if (path === '/network') return { tab: 'network', hostId: null, monitorId: null, incidentId: null };
   if (path === '/monitors') return { tab: 'monitors', hostId: null, monitorId: null, incidentId: null };
   if (path === '/logs') return { tab: 'logs', hostId: null, monitorId: null, incidentId: null };
   if (path === '/incidents') return { tab: 'incidents', hostId: null, monitorId: null, incidentId: null };
-  return { tab: 'hosts', hostId: null, monitorId: null, incidentId: null };
+  return { tab: 'overview', hostId: null, monitorId: null, incidentId: null };
 }
 
 export function App() {
@@ -149,7 +151,7 @@ export function App() {
   const [defaultProxyDisplay, setDefaultProxyDisplay] = useState('');
   const [showAddMonitor, setShowAddMonitor] = useState(false);
 
-  // Active incidents & active silences power sidebar badge + bi-directional Host/Monitor alerts & 1-click mute
+  // Active incidents & active silences power sidebar badge + Overview + bi-directional Host/Monitor alerts
   const [incidentSummary, setIncidentSummary] = useState<IncidentSummary>(EMPTY_INCIDENT_SUMMARY);
   const [activeIncidents, setActiveIncidents] = useState<Incident[]>([]);
   const [activeSilences, setActiveSilences] = useState<Silence[]>([]);
@@ -218,6 +220,7 @@ export function App() {
 
   const serverHosts = useMemo(() => hosts.filter((h) => !isNetworkDevice(h)), [hosts]);
   const networkDevices = useMemo(() => hosts.filter((h) => isNetworkDevice(h)), [hosts]);
+  const networkDeviceIds = useMemo(() => new Set(networkDevices.map((d) => d.id)), [networkDevices]);
   const serverSummary = useMemo(() => computeServerSummary(serverHosts), [serverHosts]);
 
   const fetchMonitors = useCallback(async () => {
@@ -251,21 +254,17 @@ export function App() {
   useEffect(() => {
     if (!auth) return;
     fetchHosts();
+    fetchMonitors();
     fetchActiveAlerts();
     const hostTimer = window.setInterval(fetchHosts, 15000);
+    const monTimer = window.setInterval(fetchMonitors, 30000);
     const alertTimer = window.setInterval(fetchActiveAlerts, 30000);
     return () => {
       window.clearInterval(hostTimer);
+      window.clearInterval(monTimer);
       window.clearInterval(alertTimer);
     };
-  }, [auth, fetchHosts, fetchActiveAlerts]);
-
-  useEffect(() => {
-    if (!auth || activeTab !== 'monitors') return;
-    fetchMonitors();
-    const timer = window.setInterval(fetchMonitors, 30000);
-    return () => window.clearInterval(timer);
-  }, [auth, activeTab, fetchMonitors]);
+  }, [auth, fetchHosts, fetchMonitors, fetchActiveAlerts]);
 
   // Real-time SSE updates (debounced to keep single-connection SQLite load minimal)
   useEffect(() => {
@@ -283,7 +282,7 @@ export function App() {
     });
 
     es.addEventListener('monitor_update', (evt) => {
-      if (activeTabRef.current !== 'monitors') return;
+      if (activeTabRef.current !== 'monitors' && activeTabRef.current !== 'overview') return;
       let eventMonitorId = '';
       try {
         const parsed = JSON.parse((evt as MessageEvent).data || '{}');
@@ -303,7 +302,7 @@ export function App() {
       monitorDebounceRef.current = window.setTimeout(() => {
         if (selectedMonitorIdRef.current) {
           setMonitorLiveTick((n) => n + 1);
-        } else if (activeTabRef.current === 'monitors') {
+        } else {
           fetchMonitors();
         }
       }, 1200);
@@ -331,7 +330,7 @@ export function App() {
     setSelectedHostId(null);
     setSelectedMonitorId(null);
     setSelectedIncidentId(null);
-    const nextPath = tab === 'hosts' ? '/' : `/${tab}`;
+    const nextPath = tab === 'overview' ? '/' : `/${tab}`;
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, '', nextPath);
     }
@@ -393,6 +392,22 @@ export function App() {
     }
   };
 
+  const navCounts = useMemo(() => {
+    const hostProblems = serverHosts.filter((h) => h.status === 'offline' || h.health === 'warning').length;
+    const hostCritical = serverHosts.some((h) => h.status === 'offline');
+    const netProblems = networkDevices.filter(
+      (d) => d.status === 'offline' || d.health === 'warning' || (d.router?.has_campus_guards && !d.router.guards_ok),
+    ).length;
+    const netCritical = networkDevices.some((d) => d.status === 'offline');
+    const monProblems = monitorSummary.down + monitorSummary.degraded;
+    const monCritical = monitorSummary.down > 0;
+    return {
+      hosts: { total: serverHosts.length, problem: hostProblems, critical: hostCritical },
+      network: { total: networkDevices.length, problem: netProblems, critical: netCritical },
+      monitors: { total: monitorSummary.total, problem: monProblems, critical: monCritical },
+    };
+  }, [serverHosts, networkDevices, monitorSummary]);
+
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--pg-canvas)] text-xs text-[var(--pg-text-muted)]">
@@ -405,16 +420,14 @@ export function App() {
     return (
       <LoginPage
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         onSuccess={checkSession}
       />
     );
   }
 
-  const isMonitorsTab = activeTab === 'monitors';
-  const isNetworkTab = activeTab === 'network';
-
   const selectedHostObj = selectedHostId ? hosts.find((h) => h.id === selectedHostId) : undefined;
+  const selectedMonitorObj = selectedMonitorId ? monitors.find((m) => m.id === selectedMonitorId) : undefined;
   const detailBackTab: NavTab =
     selectedHostObj && isNetworkDevice(selectedHostObj)
       ? 'network'
@@ -422,34 +435,107 @@ export function App() {
         ? 'network'
         : 'hosts';
 
-  const primaryActionLabel = isMonitorsTab
-    ? t('layout.addMonitor')
-    : isNetworkTab
-      ? t('layout.addNetwork')
-      : t('layout.addHost');
+  // Contextual Primary Add Action (hidden on incidents / logs)
+  const primaryAction: PrimaryAction =
+    activeTab === 'overview'
+      ? {
+          type: 'menu',
+          label: t('layout.add'),
+          items: [
+            {
+              id: 'add-host',
+              label: t('layout.addHost'),
+              desc: t('layout.addHostDesc'),
+              icon: 'host',
+              onClick: () => openAddHost('agent'),
+            },
+            {
+              id: 'add-network',
+              label: t('layout.addNetwork'),
+              desc: t('layout.addNetworkDesc'),
+              icon: 'network',
+              onClick: () => openAddHost('prometheus'),
+            },
+            {
+              id: 'add-monitor',
+              label: t('layout.addMonitor'),
+              desc: t('layout.addMonitorDesc'),
+              icon: 'monitor',
+              onClick: () => setShowAddMonitor(true),
+            },
+          ],
+        }
+      : activeTab === 'hosts'
+        ? { type: 'single', label: t('layout.addHost'), onClick: () => openAddHost('agent') }
+        : activeTab === 'network'
+          ? { type: 'single', label: t('layout.addNetwork'), onClick: () => openAddHost('prometheus') }
+          : activeTab === 'monitors'
+            ? { type: 'single', label: t('layout.addMonitor'), onClick: () => setShowAddMonitor(true) }
+            : null;
 
-  const handlePrimaryAction = () => {
-    if (isMonitorsTab) {
-      setShowAddMonitor(true);
-    } else if (isNetworkTab) {
-      openAddHost('prometheus');
-    } else {
-      openAddHost('agent');
+  // Breadcrumb trail for desktop top bar
+  const breadcrumbs: BreadcrumbItem[] = (() => {
+    if (activeTab === 'overview') {
+      return [{ label: t('nav.overview') }];
     }
-  };
+    const root: BreadcrumbItem = { label: t('nav.overview'), onClick: () => navigateTab('overview') };
+    if (activeTab === 'hosts') {
+      if (selectedHostId) {
+        return [
+          root,
+          { label: t('nav.hosts'), onClick: () => navigateTab('hosts') },
+          { label: selectedHostObj?.name || selectedHostId },
+        ];
+      }
+      return [root, { label: t('nav.hosts') }];
+    }
+    if (activeTab === 'network') {
+      if (selectedHostId) {
+        return [
+          root,
+          { label: t('nav.network'), onClick: () => navigateTab('network') },
+          { label: selectedHostObj?.name || selectedHostId },
+        ];
+      }
+      return [root, { label: t('nav.network') }];
+    }
+    if (activeTab === 'monitors') {
+      if (selectedMonitorId) {
+        return [
+          root,
+          { label: t('nav.monitors'), onClick: () => navigateTab('monitors') },
+          { label: selectedMonitorObj?.name || selectedMonitorId },
+        ];
+      }
+      return [root, { label: t('nav.monitors') }];
+    }
+    if (activeTab === 'incidents') {
+      if (selectedIncidentId) {
+        return [
+          root,
+          { label: t('nav.incidents'), onClick: () => navigateTab('incidents') },
+          { label: `#${selectedIncidentId.slice(0, 8)}` },
+        ];
+      }
+      return [root, { label: t('nav.incidents') }];
+    }
+    return [root, { label: t('nav.logs') }];
+  })();
 
   const pageHero =
     selectedHostId || selectedMonitorId || selectedIncidentId
       ? null
-      : activeTab === 'hosts'
-        ? { title: t('nav.hosts'), subtitle: t('page.sub.hosts') }
-        : activeTab === 'network'
-          ? { title: t('nav.network'), subtitle: t('page.sub.network') }
-          : activeTab === 'monitors'
-            ? { title: t('nav.monitors'), subtitle: t('page.sub.monitors') }
-            : activeTab === 'incidents'
-              ? { title: t('nav.incidents'), subtitle: t('page.sub.incidents') }
-              : { title: t('nav.logs'), subtitle: t('page.sub.logs') };
+      : activeTab === 'overview'
+        ? { title: t('nav.overview'), subtitle: t('page.sub.overview') }
+        : activeTab === 'hosts'
+          ? { title: t('nav.hosts'), subtitle: t('page.sub.hosts') }
+          : activeTab === 'network'
+            ? { title: t('nav.network'), subtitle: t('page.sub.network') }
+            : activeTab === 'monitors'
+              ? { title: t('nav.monitors'), subtitle: t('page.sub.monitors') }
+              : activeTab === 'incidents'
+                ? { title: t('nav.incidents'), subtitle: t('page.sub.incidents') }
+                : { title: t('nav.logs'), subtitle: t('page.sub.logs') };
 
   return (
     <Layout
@@ -457,18 +543,39 @@ export function App() {
       version={auth.version}
       activeTab={activeTab}
       onSelectTab={navigateTab}
+      showLogsTab={Boolean(auth.features?.vlogs_enabled)}
+      navCounts={navCounts}
       activeIncidentsCount={incidentSummary.active_total}
       criticalIncidentsCount={incidentSummary.critical}
       theme={theme}
-      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
       sseConnected={sseConnected}
+      breadcrumbs={breadcrumbs}
       onExportReport={() => setShowExportReport(true)}
-      primaryActionLabel={primaryActionLabel}
-      onPrimaryAction={handlePrimaryAction}
+      primaryAction={primaryAction}
       onLogout={handleLogout}
       hero={pageHero}
     >
-      {activeTab === 'hosts' || activeTab === 'network' ? (
+      {activeTab === 'overview' ? (
+        <OverviewPage
+          serverHosts={serverHosts}
+          networkDevices={networkDevices}
+          serverSummary={serverSummary}
+          monitors={monitors}
+          monitorSummary={monitorSummary}
+          incidentSummary={incidentSummary}
+          activeIncidents={activeIncidents}
+          networkDeviceIds={networkDeviceIds}
+          incidentLiveTick={incidentLiveTick}
+          loading={hostsLoading}
+          onSelectHost={navigateHost}
+          onSelectNetwork={navigateNetworkDevice}
+          onSelectMonitor={navigateMonitor}
+          onSelectIncident={navigateIncident}
+          onNavigateTab={navigateTab}
+          onAddMonitor={() => setShowAddMonitor(true)}
+        />
+      ) : activeTab === 'hosts' || activeTab === 'network' ? (
         selectedHostId ? (
           <HostDetailPage
             hostId={selectedHostId}
@@ -530,6 +637,7 @@ export function App() {
             incidentId={selectedIncidentId}
             liveTick={incidentLiveTick}
             activeSilences={activeSilences}
+            networkDeviceIds={networkDeviceIds}
             onBack={() => navigateTab('incidents')}
             onSelectHost={navigateHost}
             onSelectMonitor={navigateMonitor}
@@ -538,6 +646,7 @@ export function App() {
         ) : (
           <IncidentsPage
             liveTick={incidentLiveTick}
+            networkDeviceIds={networkDeviceIds}
             onSelectIncident={navigateIncident}
             onSelectHost={navigateHost}
             onSelectMonitor={navigateMonitor}

@@ -30,6 +30,7 @@ type SubTab = 'incidents' | 'rules' | 'channels' | 'silences';
 
 interface IncidentsPageProps {
   liveTick: number;
+  networkDeviceIds: Set<string>;
   onSelectIncident: (id: string) => void;
   onSelectHost: (id: string) => void;
   onSelectMonitor: (id: string) => void;
@@ -48,6 +49,7 @@ const EMPTY_SUMMARY: IncidentSummary = {
 
 export function IncidentsPage({
   liveTick,
+  networkDeviceIds,
   onSelectIncident,
   onSelectHost,
   onSelectMonitor,
@@ -477,7 +479,7 @@ export function IncidentsPage({
             </div>
 
             {!loadingIncidents && incidents.length > 0 && (
-              <div className="hidden lg:grid lg:grid-cols-[152px_minmax(0,1fr)_160px_176px] gap-4 px-5 py-2 border-b border-[var(--pg-border-subtle)] bg-[var(--pg-canvas)]/35 text-[11px] font-medium text-[var(--pg-text-muted)]">
+              <div className="hidden lg:grid lg:grid-cols-[108px_minmax(0,1fr)_116px_144px] gap-4 px-5 py-2 border-b border-[var(--pg-border-subtle)] bg-[var(--pg-canvas)]/35 text-[11px] font-medium text-[var(--pg-text-muted)]">
                 <div>{t('inc.col.status')}</div>
                 <div>{t('inc.col.incident')}</div>
                 <div>{t('inc.col.duration')}</div>
@@ -501,14 +503,15 @@ export function IncidentsPage({
                   const isBusy = busyId === inc.id;
                   const isResolved = inc.status === 'resolved';
                   const isCritical = inc.severity === 'critical';
-                  const { title, summary: desc } = localizeIncidentText(inc, locale);
+                  const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
+                  const { title, summary: desc } = localizeIncidentText(inc, locale, isNet);
                   const ongoingSec = Math.max(0, nowUnix - inc.triggered_at);
 
                   return (
                     <div
                       key={inc.id}
                       onClick={() => onSelectIncident(inc.id)}
-                      className={`group relative px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] cursor-pointer transition-colors duration-150 grid grid-cols-1 lg:grid-cols-[152px_minmax(0,1fr)_160px_176px] gap-2.5 lg:gap-4 items-start lg:items-center ${
+                      className={`group relative px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] cursor-pointer transition-colors duration-150 grid grid-cols-1 lg:grid-cols-[108px_minmax(0,1fr)_116px_144px] gap-2.5 lg:gap-4 items-start lg:items-center ${
                         !isResolved
                           ? isCritical
                             ? 'before:absolute before:left-0 before:inset-y-2.5 before:w-[2.5px] before:rounded-r before:bg-[var(--pg-danger-solid)]'
@@ -564,33 +567,29 @@ export function IncidentsPage({
                         )}
                       </div>
 
-                      {/* Column 2: Uniform 2-Line Title + Entity & Summary */}
+                      {/* Column 2: Title + Entity Chip & Full-Width Summary */}
                       <div className="min-w-0 space-y-1">
-                        <div
-                          title={title}
-                          className="text-[13.5px] font-medium truncate transition-colors duration-150 text-[var(--pg-text)]"
-                        >
-                          {title}
-                        </div>
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                          <span
+                            title={title}
+                            className="text-[13.5px] font-medium text-[var(--pg-text)] leading-snug"
+                          >
+                            {title}
+                          </span>
                           <button
                             type="button"
                             onClick={(e) => jumpToEntity(e, inc)}
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)]/85 hover:bg-[var(--pg-surface-elevated)] text-[11px] font-mono text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150 shrink-0 whitespace-nowrap"
                           >
-                            {entityTypeLabel(inc.entity_type)} · {inc.entity_name}
+                            {entityTypeLabel(isNet ? 'network' : inc.entity_type)} · {inc.entity_name}
                             <ExternalLink className="w-2.5 h-2.5 opacity-70" />
                           </button>
-                          <span
-                            title={desc}
-                            className={`text-xs truncate min-w-0 flex-1 transition-colors duration-150 ${
-                              isResolved
-                                ? 'text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)]'
-                                : 'text-[var(--pg-text-secondary)]'
-                            }`}
-                          >
-                            {desc}
-                          </span>
+                        </div>
+                        <div
+                          title={desc}
+                          className="text-xs text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)] leading-relaxed line-clamp-1 transition-colors duration-150"
+                        >
+                          {desc}
                         </div>
                       </div>
 

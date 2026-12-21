@@ -96,8 +96,12 @@ export function HostSettingsModal({
       <div className="pg-card w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--pg-border)]">
           <div>
-            <h2 className="text-sm font-semibold text-[var(--pg-text)]">{t('hostSettings.title')}</h2>
-            <p className="text-xs text-[var(--pg-text-secondary)]">{t('hostSettings.subtitle')}</p>
+            <h2 className="text-sm font-semibold text-[var(--pg-text)]">
+              {isProm ? t('hostSettings.deviceTitle') : t('hostSettings.title')}
+            </h2>
+            <p className="text-xs text-[var(--pg-text-secondary)]">
+              {isProm ? t('hostSettings.deviceSubtitle') : t('hostSettings.subtitle')}
+            </p>
           </div>
           <button
             onClick={onClose}

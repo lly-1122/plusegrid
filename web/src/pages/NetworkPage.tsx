@@ -238,7 +238,7 @@ export function NetworkPage({
     return (
       <button
         type="button"
-        title={localizeIncidentText(first, locale).title}
+        title={localizeIncidentText(first, locale, true).title}
         onClick={(e) => {
           e.stopPropagation();
           onSelectIncident(first.id);

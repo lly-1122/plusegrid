@@ -61,17 +61,24 @@ export function localizeRuleNameString(name: string, locale: Locale): string {
 export function localizeIncidentText(
   inc: Pick<Incident, 'title' | 'summary'>,
   locale: Locale,
+  isNetwork = false,
 ): { title: string; summary: string } {
   if (locale === 'zh-CN') {
-    return {
-      title: translateTitleToZh(inc.title),
-      summary: translateSummaryToZh(inc.summary),
-    };
+    let title = translateTitleToZh(inc.title);
+    let summary = translateSummaryToZh(inc.summary);
+    if (isNetwork) {
+      title = title.replace(/^主机离线：/, '设备离线：');
+      summary = summary.replace(/^主机 /, '网络设备 ');
+    }
+    return { title, summary };
   }
-  return {
-    title: translateTitleToEn(inc.title),
-    summary: translateSummaryToEn(inc.summary),
-  };
+  let title = translateTitleToEn(inc.title);
+  let summary = translateSummaryToEn(inc.summary);
+  if (isNetwork) {
+    title = title.replace(/^Host offline:/, 'Device offline:');
+    summary = summary.replace(/^Host /, 'Device ');
+  }
+  return { title, summary };
 }
 
 function translateTitleToZh(raw: string): string {

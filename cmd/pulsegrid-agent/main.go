@@ -79,7 +79,9 @@ func main() {
 	}
 
 	collectAndPush := func(sendMeta bool) {
-		sampleCtx, sampleCancel := context.WithTimeout(ctx, 10*time.Second)
+		// 30s: docker stats for many containers on a busy node can exceed 10s, which
+		// previously starved the subsequent metrics flush (context deadline exceeded).
+		sampleCtx, sampleCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer sampleCancel()
 
 		pt := sysCol.CollectSample(sampleCtx)
