@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/pulsegrid/pulsegrid/internal/monitor"
 	"github.com/pulsegrid/pulsegrid/internal/store"
 )
 
@@ -47,27 +49,30 @@ func ValidateScrapeURL(raw string) (string, error) {
 
 // Options configures the Prometheus Pull Scraper Scheduler.
 type Options struct {
-	MaxConcurrency int
-	TickInterval   time.Duration
-	OnHostUpdated  func(hostID string)
-	Logger         *slog.Logger
-	HTTPClient     *http.Client
+	DefaultProxyURL string
+	MaxConcurrency  int
+	TickInterval    time.Duration
+	OnHostUpdated   func(hostID string)
+	Logger          *slog.Logger
+	HTTPClient      *http.Client
 }
 
 // Scheduler periodically pulls /metrics from all Prometheus-mode hosts and persists telemetry into SQLite.
 type Scheduler struct {
-	store         *store.Store
-	tracker       *StateTracker
-	client        *http.Client
-	tickInterval  time.Duration
-	sem           chan struct{}
-	onHostUpdated func(hostID string)
-	logger        *slog.Logger
+	store           *store.Store
+	tracker         *StateTracker
+	client          *http.Client
+	defaultProxyURL string
+	tickInterval    time.Duration
+	sem             chan struct{}
+	onHostUpdated   func(hostID string)
+	logger          *slog.Logger
 
-	mu          sync.Mutex
-	lastAttempt map[string]time.Time
-	inFlight    map[string]bool
-	hostLocks   map[string]*sync.Mutex
+	mu             sync.Mutex
+	proxyClients   map[string]*http.Client
+	lastAttempt    map[string]time.Time
+	inFlight       map[string]bool
+	hostLocks      map[string]*sync.Mutex
 
 	wg sync.WaitGroup
 }
@@ -99,17 +104,53 @@ func NewScheduler(st *store.Store, opts Options) *Scheduler {
 		}
 	}
 	return &Scheduler{
-		store:         st,
-		tracker:       NewStateTracker(),
-		client:        client,
-		tickInterval:  tick,
-		sem:           make(chan struct{}, conc),
-		onHostUpdated: opts.OnHostUpdated,
-		logger:        logger,
-		lastAttempt:   make(map[string]time.Time),
-		inFlight:      make(map[string]bool),
-		hostLocks:     make(map[string]*sync.Mutex),
+		store:           st,
+		tracker:         NewStateTracker(),
+		client:          client,
+		defaultProxyURL: strings.TrimSpace(opts.DefaultProxyURL),
+		tickInterval:    tick,
+		sem:             make(chan struct{}, conc),
+		onHostUpdated:   opts.OnHostUpdated,
+		logger:          logger,
+		proxyClients:    make(map[string]*http.Client),
+		lastAttempt:     make(map[string]time.Time),
+		inFlight:        make(map[string]bool),
+		hostLocks:       make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *Scheduler) clientForHost(cfg store.HostConfig) (*http.Client, error) {
+	proxyURL := strings.TrimSpace(cfg.ProxyURL)
+	if proxyURL == "" && cfg.UseDefaultProxy {
+		proxyURL = s.defaultProxyURL
+	}
+	if proxyURL == "" {
+		return s.client, nil
+	}
+	s.mu.Lock()
+	if cl, ok := s.proxyClients[proxyURL]; ok {
+		s.mu.Unlock()
+		return cl, nil
+	}
+	s.mu.Unlock()
+
+	dialFn, err := monitor.NewProxyDialer(proxyURL, &net.Dialer{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	cl := &http.Client{
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         dialFn,
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
+	s.mu.Lock()
+	s.proxyClients[proxyURL] = cl
+	s.mu.Unlock()
+	return cl, nil
 }
 
 func (s *Scheduler) hostMutex(hostID string) *sync.Mutex {
@@ -299,8 +340,13 @@ func (s *Scheduler) scrapeHost(ctx context.Context, h store.Host) (ConvertResult
 	req.Header.Set("Accept", "text/plain; version=0.0.4; charset=utf-8, */*;q=0.1")
 	req.Header.Set("User-Agent", "PulseGrid-PromScrape/1.0")
 
+	httpClient, err := s.clientForHost(h.Config)
+	if err != nil {
+		_ = s.store.UpdateRouterScrapeError(ctx, h.ID, err.Error())
+		return ConvertResult{}, err
+	}
 	start := time.Now()
-	resp, err := s.client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		_ = s.store.UpdateRouterScrapeError(ctx, h.ID, err.Error())
 		return ConvertResult{}, err

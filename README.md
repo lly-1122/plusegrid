@@ -2,7 +2,7 @@
 
 Lightweight, single-binary Go infrastructure & observability platform for Linux, Windows, Docker hosts, network gateways/APs, and Uptime/TLS probes.
 
-## Key Features (`v1.0.0`)
+## Key Features (`v1.1.0`)
 
 - **Single-Binary Server (`pulsegrid-server`)**: Embeds the React 19 + Tailwind CSS v4 frontend via `go:embed`, backed by pure-Go SQLite WAL (`modernc.org/sqlite`, zero CGO) and real-time Server-Sent Events (SSE).
 - **Unified Overview & Request-Path Topology**:
@@ -13,6 +13,12 @@ Lightweight, single-binary Go infrastructure & observability platform for Linux,
   - Cross-platform Go agent (Linux amd64/arm64, Windows amd64) collecting CPU, Memory/Swap, Disk Usage & I/O, Network Rx/Tx, Load Average, Processes, and live Docker container stats via `/var/run/docker.sock`.
   - Automatic downsampling & retention: 15s raw (48h) → 5m (`avg / max / p95`, 30d) → 1h (365d).
   - 6 synchronized SVG charts with crosshair sync and click-drag brush zoom, plus one-line Linux `systemd` (`/install.sh`) and Windows PowerShell deploy commands.
+- **Database & oGRAC Monitoring (`pulsegrid-agent` + `/api/v1/databases`)**:
+  - Read-only openGauss / oGRAC telemetry collection via `--db-mode auto|off|opengauss|ograc|both`, including runtime metrics, cluster/CMS/DSS state, and configuration/runtime parameter drift detection.
+  - Built-in database health alert rules, snapshot history, and dedicated `/api/v1/databases` summary/detail/metrics APIs.
+- **Passive Agent Pull Mode**:
+  - `pulsegrid-agent --listen :9109 --token <pg_host_token>` exposes an authenticated `/pull/v1/snapshot` endpoint; `pulsegrid-server` pulls snapshots on a schedule directly or through SOCKS5/HTTP proxies.
+  - Pull requests are signed with HMAC-SHA256 using the stored token hash, so the server does not need to keep plaintext agent tokens in SQLite.
 - **Network Devices (Prometheus Pull)**:
   - Native Prometheus scraper for OpenWrt gateways and wireless APs: per-core SoftIRQ, Conntrack watermark, WAN/LAN throughput, Wi-Fi radio & station signal metrics, and optional campus/anti-detection guard health checks.
 - **Uptime & SSL Probes**:
@@ -36,6 +42,9 @@ PG_LISTEN_ADDR=:8090 PG_ADMIN_PASS='CHANGE_ME_ADMIN_PASSWORD' ./bin/pulsegrid-se
 
 # Run agent on Linux / Windows
 ./bin/pulsegrid-agent-linux-amd64 --server http://127.0.0.1:8090 --token <pg_host_token>
+
+# Run agent in passive pull mode (server pulls from agent)
+./bin/pulsegrid-agent --listen :9109 --token <pg_host_token> --db-mode auto
 ```
 
 Or build and run via Docker Compose (`deploy/docker-compose.yml`):
@@ -57,3 +66,15 @@ cd deploy && PG_ADMIN_PASS='CHANGE_ME_ADMIN_PASSWORD' docker compose up -d --bui
 | `PG_NOTIFY_LANG` | `zh-CN` | Default outbound alert card language (`zh-CN` or `en-US`, also configurable in UI Settings) |
 | `PG_OFFLINE_AFTER` | `90s` | Duration without heartbeat/metrics before marking a host offline |
 | `PG_COOKIE_SECURE` | `false` | Set `true` when served behind HTTPS |
+
+## Database Monitoring Variables (`pulsegrid-agent`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PG_DB_MODE` | `auto` | Database collection mode: `auto`, `off`, `opengauss`, `ograc`, or `both` |
+| `PG_DB_HOST` | *(local socket)* | openGauss socket directory or host |
+| `PG_DB_PORT` | `0` | openGauss port (`0` = auto-detect or `5432`) |
+| `PG_DB_USER` | *(empty)* | openGauss monitoring user |
+| `PG_DB_PASSWORD` | *(empty)* | openGauss password, read from the environment |
+| `PG_DB_NAME` | `postgres` | openGauss database name |
+| `PG_OGRAC_CONN` | `/ as sysdba` | oGRAC `ogsql`/`ctsql` connection arguments |

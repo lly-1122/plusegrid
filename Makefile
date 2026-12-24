@@ -1,6 +1,6 @@
 .PHONY: all build-web build-server build-agent build-agent-linux-amd64 build-agent-linux-arm64 build-agent-windows-amd64 test vet clean
 
-VERSION ?= v1.0.0
+VERSION ?= v1.1.0
 LDFLAGS := -s -w -X github.com/pulsegrid/pulsegrid/internal/version.Version=$(VERSION)
 
 all: build-web build-server build-agent

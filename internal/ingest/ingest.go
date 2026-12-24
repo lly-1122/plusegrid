@@ -25,7 +25,8 @@ type MetricsPayload struct {
 	Metrics    []store.HostMetricPoint `json:"metrics"`
 	Containers []store.ContainerMetric `json:"containers,omitempty"`
 	// HasContainers tells the server whether container collection ran (even if 0 containers exist).
-	HasContainers bool `json:"has_containers"`
+	HasContainers bool              `json:"has_containers"`
+	DBSnapshot    *store.DBSnapshot `json:"db_snapshot,omitempty"`
 }
 
 // HeartbeatPayload is sent by pulsegrid-agent to POST /ingest/v1/heartbeat.
@@ -114,6 +115,19 @@ func (g *Gateway) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 		g.logger.Error("ingest batch failed", "host_id", host.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to store metrics"})
 		return
+	}
+
+	if payload.DBSnapshot != nil {
+		dbSnap := *payload.DBSnapshot
+		dbSnap.HostID = host.ID
+		if dbSnap.TS <= 0 || dbSnap.TS > now+300 {
+			dbSnap.TS = now
+		}
+		if _, err := g.store.SaveDBSnapshot(r.Context(), dbSnap); err != nil {
+			g.logger.Warn("save pushed db snapshot failed", "host_id", host.ID, "err", err)
+		} else {
+			_ = g.store.EnsureDefaultDBAlertRules(r.Context())
+		}
 	}
 
 	if g.onUpdate != nil {

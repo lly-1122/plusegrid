@@ -334,6 +334,10 @@ func (e *Engine) evaluateOnceLocked(ctx context.Context) ([]postEvalAction, erro
 	if err != nil {
 		return nil, fmt.Errorf("list router snapshots: %w", err)
 	}
+	dbSnaps, err := e.store.ListAllDBSnapshots(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list db snapshots: %w", err)
+	}
 
 	containersByHost := make(map[string][]store.ContainerMetric, len(hosts))
 	for _, c := range containers {
@@ -416,6 +420,25 @@ func (e *Engine) evaluateOnceLocked(ctx context.Context) ([]postEvalAction, erro
 					continue
 				}
 				cand := buildRouterCandidate(rule, h, snap, isZh)
+				if act, ok := e.applyCandidate(ctx, cand, activeSilences, nowUnix); ok {
+					actions = append(actions, act)
+				}
+			}
+
+		case store.RuleTypeDBDown, store.RuleTypeDBConnections, store.RuleTypeDBOGRACCluster:
+			for _, h := range hosts {
+				if !matchHostScope(rule.Scope, h.Host) {
+					continue
+				}
+				hs := hostStates[h.ID]
+				dedupKey := makeDedupKey(rule.ID, store.EntityTypeHost, h.ID)
+				snap, hasSnap := dbSnaps[h.ID]
+				// Anti-noise #2: When host itself is offline/pending, suppress DB cascade alerts.
+				if hs.neverSeen || hs.rawOffline || !hasSnap || snap == nil {
+					e.clearPendingKey(dedupKey)
+					continue
+				}
+				cand := buildDBCandidate(rule, h, *snap, isZh)
 				if act, ok := e.applyCandidate(ctx, cand, activeSilences, nowUnix); ok {
 					actions = append(actions, act)
 				}
@@ -1042,6 +1065,143 @@ func buildRouterSnapshotJSON(h store.HostOverview, rs store.RouterSnapshot, metr
 	}
 	if len(failedGuards) > 0 {
 		m["failed_guards"] = strings.Join(failedGuards, ", ")
+	}
+	if h.Latest != nil {
+		m["cpu_pct"] = h.Latest.CPUPct
+		m["mem_pct"] = h.Latest.MemPct
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+func buildDBCandidate(rule store.AlertRule, h store.HostOverview, ds store.DBSnapshot, isZh bool) evalCandidate {
+	dedupKey := makeDedupKey(rule.ID, store.EntityTypeHost, h.ID)
+	name := hostDisplayName(h.Host)
+	engineLabel := ds.Engine
+	if engineLabel == "" {
+		engineLabel = "Database"
+	}
+	cand := evalCandidate{
+		rule:       rule,
+		dedupKey:   dedupKey,
+		entityType: store.EntityTypeHost,
+		entityID:   h.ID,
+		entityName: name,
+	}
+
+	switch rule.RuleType {
+	case store.RuleTypeDBDown:
+		if ds.Status == store.DBStatusDown || !ds.Point.Up {
+			cand.state = stateBreached
+			errDetail := ds.ScrapeError
+			if errDetail == "" {
+				errDetail = "instance unreachable"
+			}
+			if isZh {
+				cand.title = fmt.Sprintf("数据库实例异常：%s（%s）", name, engineLabel)
+				cand.summary = fmt.Sprintf("主机 %s 上的 %s 实例不可用：%s", name, engineLabel, errDetail)
+			} else {
+				cand.title = fmt.Sprintf("Database down on %s (%s)", name, engineLabel)
+				cand.summary = fmt.Sprintf("%s instance on %s is down: %s", engineLabel, name, errDetail)
+			}
+			cand.snapshotJSON = buildDBSnapshotJSON(h, ds, "db_down", 0, 0)
+			return cand
+		}
+		cand.state = stateHealthy
+		if isZh {
+			cand.recoverMsg = fmt.Sprintf("主机 %s 上的 %s 数据库实例已恢复在线", name, engineLabel)
+		} else {
+			cand.recoverMsg = fmt.Sprintf("%s instance on %s is back online", engineLabel, name)
+		}
+		return cand
+
+	case store.RuleTypeDBConnections:
+		if ds.Point.MaxConnections <= 0 {
+			cand.state = stateSkip
+			return cand
+		}
+		observed := ds.Point.ConnUsagePct
+		if observed >= rule.Threshold {
+			cand.state = stateBreached
+			if isZh {
+				cand.title = fmt.Sprintf("数据库连接池水位过高：%s（%.1f%%）", name, observed)
+				cand.summary = fmt.Sprintf("%s (%s) 当前会话 %d / %d（%.1f%%，阈值 ≥ %.1f%%）", name, engineLabel, ds.Point.SessionsTotal, ds.Point.MaxConnections, observed, rule.Threshold)
+			} else {
+				cand.title = fmt.Sprintf("High DB connections on %s (%.1f%%)", name, observed)
+				cand.summary = fmt.Sprintf("%s (%s) sessions at %d / %d (%.1f%%, threshold >= %.1f%%)", name, engineLabel, ds.Point.SessionsTotal, ds.Point.MaxConnections, observed, rule.Threshold)
+			}
+			cand.snapshotJSON = buildDBSnapshotJSON(h, ds, "db_connections", observed, rule.Threshold)
+			return cand
+		}
+		cand.state = stateHealthy
+		if isZh {
+			cand.recoverMsg = fmt.Sprintf("%s 数据库连接使用率已回落至 %.1f%%（%d / %d）", name, observed, ds.Point.SessionsTotal, ds.Point.MaxConnections)
+		} else {
+			cand.recoverMsg = fmt.Sprintf("DB connection usage on %s recovered to %.1f%% (%d / %d)", name, observed, ds.Point.SessionsTotal, ds.Point.MaxConnections)
+		}
+		return cand
+
+	case store.RuleTypeDBOGRACCluster:
+		if !ds.HasOGRAC || ds.Payload.OGRAC == nil {
+			cand.state = stateSkip
+			return cand
+		}
+		og := ds.Payload.OGRAC
+		var issues []string
+		if og.DiskReadOnlyTriggered {
+			issues = append(issues, "CMS Disk ReadOnly Triggered")
+		}
+		if !og.OGRACDOnline {
+			issues = append(issues, "db OFFLINE")
+		}
+		if !og.DSSOnline {
+			issues = append(issues, "dss OFFLINE")
+		}
+		for _, res := range og.Resources {
+			if !strings.EqualFold(res.Stat, "ONLINE") {
+				issues = append(issues, fmt.Sprintf("node%d:%s=%s", res.NodeID, res.Name, res.Stat))
+			}
+		}
+		if len(issues) > 0 {
+			cand.state = stateBreached
+			joined := strings.Join(issues, ", ")
+			if isZh {
+				cand.title = fmt.Sprintf("oGRAC 集群/存储降级：%s", name)
+				cand.summary = fmt.Sprintf("节点 %s 检测到 oGRAC (CMS/DSS) 异常：%s", name, joined)
+			} else {
+				cand.title = fmt.Sprintf("oGRAC cluster degraded on %s", name)
+				cand.summary = fmt.Sprintf("oGRAC (CMS/DSS) issue on %s: %s", name, joined)
+			}
+			cand.snapshotJSON = buildDBSnapshotJSON(h, ds, "db_ograc_cluster", float64(len(issues)), 0)
+			return cand
+		}
+		cand.state = stateHealthy
+		if isZh {
+			cand.recoverMsg = fmt.Sprintf("节点 %s 的 oGRAC 集群（CMS / DSS / 数据库）均已恢复正常", name)
+		} else {
+			cand.recoverMsg = fmt.Sprintf("oGRAC cluster (CMS / DSS / DB) on %s recovered", name)
+		}
+		return cand
+	}
+
+	cand.state = stateSkip
+	return cand
+}
+
+func buildDBSnapshotJSON(h store.HostOverview, ds store.DBSnapshot, metric string, observed, threshold float64) string {
+	m := map[string]any{
+		"host_id":         h.ID,
+		"host_name":       hostDisplayName(h.Host),
+		"engine":          ds.Engine,
+		"metric":          metric,
+		"observed_value":  observed,
+		"threshold":       threshold,
+		"sessions_total":  ds.Point.SessionsTotal,
+		"sessions_active": ds.Point.SessionsActive,
+		"max_connections": ds.Point.MaxConnections,
+		"tps_commit":      ds.Point.TPSCommit,
+		"cache_hit_pct":   ds.Point.CacheHitPct,
+		"ts":              ds.TS,
 	}
 	if h.Latest != nil {
 		m["cpu_pct"] = h.Latest.CPUPct

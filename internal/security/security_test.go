@@ -74,3 +74,37 @@ func TestLoginGuardProgressiveLockout(t *testing.T) {
 		t.Fatalf("expected reset after success")
 	}
 }
+
+func TestPullAuthSignAndVerify(t *testing.T) {
+	raw, hash, err := GenerateToken("pg_host_")
+	if err != nil {
+		t.Fatalf("GenerateToken error: %v", err)
+	}
+	now := time.Unix(1798000000, 0)
+	req := httptest.NewRequest("GET", "/pull/v1/snapshot?since=1797999900", nil)
+	ApplyPullAuth(req, hash, now)
+
+	// Agent side computes HashToken(raw) and verifies
+	agentHash := HashToken(raw)
+	if err := VerifyPullHTTPRequest(req, agentHash, now.Add(15*time.Second), DefaultPullSkew); err != nil {
+		t.Fatalf("expected valid pull auth, got %v", err)
+	}
+
+	// Replay outside skew window must fail
+	if err := VerifyPullHTTPRequest(req, agentHash, now.Add(10*time.Minute), DefaultPullSkew); err != ErrExpiredPullAuth {
+		t.Fatalf("expected ErrExpiredPullAuth, got %v", err)
+	}
+
+	// Query tampering must fail
+	tampered := httptest.NewRequest("GET", "/pull/v1/snapshot?since=0", nil)
+	tampered.Header = req.Header.Clone()
+	if err := VerifyPullHTTPRequest(tampered, agentHash, now, DefaultPullSkew); err != ErrInvalidPullAuth {
+		t.Fatalf("expected ErrInvalidPullAuth on tampered query, got %v", err)
+	}
+
+	// Wrong token must fail
+	_, otherHash, _ := GenerateToken("pg_host_")
+	if err := VerifyPullHTTPRequest(req, otherHash, now, DefaultPullSkew); err != ErrInvalidPullAuth {
+		t.Fatalf("expected ErrInvalidPullAuth on wrong token, got %v", err)
+	}
+}

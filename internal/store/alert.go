@@ -31,6 +31,9 @@ const (
 	RuleTypeRouterConntrack   = "router_conntrack"
 	RuleTypeRouterSoftIRQ     = "router_softirq"
 	RuleTypeRouterGuard       = "router_guard"
+	RuleTypeDBDown            = "db_down"
+	RuleTypeDBConnections     = "db_connections"
+	RuleTypeDBOGRACCluster    = "db_ograc_cluster"
 )
 
 // Alert severity levels.

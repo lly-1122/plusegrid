@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pulsegrid/pulsegrid/agent/pullserver"
 	"github.com/pulsegrid/pulsegrid/internal/auth"
 	"github.com/pulsegrid/pulsegrid/internal/config"
 	"github.com/pulsegrid/pulsegrid/internal/ingest"
@@ -974,4 +975,219 @@ func TestPrometheusHostAPIE2EFlow(t *testing.T) {
 		t.Fatalf("expected 200 deleting host, got %d", delRes.StatusCode)
 	}
 	_ = delRes.Body.Close()
+}
+
+func TestAgentPullAndDatabaseAPIE2E(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db_e2e.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Config{
+		DataDir:          dir,
+		AdminUser:        "admin",
+		AdminPassword:    "SuperSecretPass123!",
+		SessionTTL:       time.Hour,
+		OfflineAfter:     90 * time.Second,
+		IngestMaxBytes:   4 * 1024 * 1024,
+		IngestRatePerMin: 300,
+		IngestIPPerMin:   600,
+	}
+	authSvc := auth.NewService(st, cfg, nil)
+	if _, err := authSvc.EnsureAdmin(context.Background()); err != nil {
+		t.Fatalf("EnsureAdmin: %v", err)
+	}
+
+	srv := New(cfg, st, authSvc, nil)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	t.Cleanup(srv.WaitBackground)
+
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": cfg.AdminPassword})
+	loginRes, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil || loginRes.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v", err)
+	}
+	cookies := loginRes.Cookies()
+	_ = loginRes.Body.Close()
+
+	authedDo := func(method, path string, body any) *http.Response {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return res
+	}
+
+	// 1. Create passive agent_pull host with DB monitoring and authenticated proxy URL; verify proxy secret redaction
+	createRes := authedDo(http.MethodPost, "/api/v1/hosts", map[string]any{
+		"name":        "cloud-ograc-114",
+		"source_type": "agent_pull",
+		"pull_url":    "http://127.0.0.1:9109",
+		"proxy_url":   "socks5://student:secretpass@127.0.0.1:51080",
+		"db_enabled":  true,
+		"tags":        []string{"opengauss", "ograc"},
+	})
+	if createRes.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(createRes.Body)
+		t.Fatalf("expected 201 creating agent_pull host, got %d: %s", createRes.StatusCode, string(b))
+	}
+	var created struct {
+		Host        store.Host `json:"host"`
+		Token       string     `json:"token"`
+		PullCommand string     `json:"pull_command"`
+	}
+	_ = json.NewDecoder(createRes.Body).Decode(&created)
+	_ = createRes.Body.Close()
+
+	if created.Host.Config.ProxyURL != "" || created.Host.Config.ProxyDisplay != "socks5://***@127.0.0.1:51080" {
+		t.Fatalf("expected proxy credentials redacted in API response, got %+v", created.Host.Config)
+	}
+	if !strings.Contains(created.PullCommand, "--listen") {
+		t.Fatalf("expected --listen in pull_command, got %q", created.PullCommand)
+	}
+
+	// Verify PATCH with masked placeholder "***" does NOT overwrite stored proxy secret
+	patchMasked := authedDo(http.MethodPatch, "/api/v1/hosts/"+created.Host.ID, map[string]any{
+		"proxy_url": "socks5://***@127.0.0.1:51080",
+	})
+	if patchMasked.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on masked PATCH, got %d", patchMasked.StatusCode)
+	}
+	_ = patchMasked.Body.Close()
+	rawStored, err := st.GetHostByID(context.Background(), created.Host.ID)
+	if err != nil || rawStored.Config.ProxyURL != "socks5://student:secretpass@127.0.0.1:51080" {
+		t.Fatalf("stored proxy secret was overwritten: %+v (err=%v)", rawStored.Config.ProxyURL, err)
+	}
+
+	// 2. Start live passive pullserver.Server with the issued token, clear proxy to direct localhost, test & pull!
+	pullAgent := pullserver.New(created.Token, 60)
+	now := time.Now().Unix()
+	pullAgent.Update(
+		&store.HostMetaUpdate{Hostname: "ograc-node0", OS: "linux", Arch: "arm64", CPUCores: 8},
+		store.HostMetricPoint{TS: now, CPUPct: 31.2, MemPct: 54.0},
+		nil,
+		false,
+		&store.DBSnapshot{
+			TS:       now,
+			Status:   store.DBStatusDegraded,
+			Engine:   "openGauss + oGRAC",
+			Version:  "7.0.0-RC3",
+			Role:     "Reformer",
+			ReadOnly: true,
+			Point: store.DBMetricPoint{
+				TS:             now,
+				Up:             true,
+				PingMS:         1.5,
+				SessionsTotal:  18,
+				SessionsActive: 3,
+				MaxConnections: 200,
+				TPSCommit:      210.5,
+				CacheHitPct:    99.1,
+				ReadOnly:       true,
+			},
+			Payload: store.DBSnapshotPayload{
+				Port: 1611,
+				OGRAC: &store.OGRACClusterInfo{
+					Detected:              true,
+					CMSOnline:             true,
+					DSSOnline:             true,
+					OGRACDOnline:          true,
+					NodeCount:             1,
+					OnlineNodes:           1,
+					ReformerNodeID:        0,
+					DiskReadOnlyTriggered: true,
+				},
+				Params: []store.DBParamItem{
+					{
+						Name:         "ENABLE_DUAL_CLUSTER",
+						Category:     "ogracd",
+						RuntimeValue: "FALSE",
+						FileValue:    "TRUE",
+						HasRuntime:   true,
+						HasFile:      true,
+					},
+				},
+			},
+		},
+	)
+	agentTS := httptest.NewServer(pullAgent.Handler())
+	defer agentTS.Close()
+
+	patchDirect := authedDo(http.MethodPatch, "/api/v1/hosts/"+created.Host.ID, map[string]any{
+		"pull_url":  agentTS.URL,
+		"proxy_url": "",
+	})
+	if patchDirect.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating pull_url, got %d", patchDirect.StatusCode)
+	}
+	_ = patchDirect.Body.Close()
+
+	testPullRes := authedDo(http.MethodPost, "/api/v1/hosts/test-pull", map[string]any{
+		"host_id":  created.Host.ID,
+		"pull_url": agentTS.URL,
+	})
+	if testPullRes.StatusCode != http.StatusOK {
+		t.Fatalf("test-pull expected 200, got %d", testPullRes.StatusCode)
+	}
+	var testBody struct {
+		OK         bool   `json:"ok"`
+		DBDetected bool   `json:"db_detected"`
+		DBEngine   string `json:"db_engine"`
+	}
+	_ = json.NewDecoder(testPullRes.Body).Decode(&testBody)
+	_ = testPullRes.Body.Close()
+	if !testBody.OK || !testBody.DBDetected || testBody.DBEngine != "openGauss + oGRAC" {
+		t.Fatalf("unexpected test-pull body: %+v", testBody)
+	}
+
+	scrapeRes := authedDo(http.MethodPost, "/api/v1/hosts/"+created.Host.ID+"/scrape", nil)
+	if scrapeRes.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(scrapeRes.Body)
+		t.Fatalf("scrape expected 200, got %d: %s", scrapeRes.StatusCode, string(b))
+	}
+	_ = scrapeRes.Body.Close()
+
+	// 3. Verify GET /api/v1/databases and GET /api/v1/databases/{id}
+	dbListRes := authedDo(http.MethodGet, "/api/v1/databases", nil)
+	if dbListRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/databases expected 200, got %d", dbListRes.StatusCode)
+	}
+	var dbList struct {
+		Summary struct {
+			Total           int `json:"total"`
+			ParamDriftTotal int `json:"param_drift_total"`
+			ReadOnlyCount   int `json:"read_only_count"`
+		} `json:"summary"`
+	}
+	_ = json.NewDecoder(dbListRes.Body).Decode(&dbList)
+	_ = dbListRes.Body.Close()
+	if dbList.Summary.Total != 1 || dbList.Summary.ParamDriftTotal != 1 || dbList.Summary.ReadOnlyCount != 1 {
+		t.Fatalf("unexpected databases summary: %+v", dbList.Summary)
+	}
+
+	// 4. Verify oGRAC alert rule evaluates and fires cleanly when duration=0
+	_, _ = st.DB().Exec(`UPDATE alert_rules SET duration_sec = 0 WHERE id = 'builtin-db-ograc-cluster'`)
+	if err := srv.AlertEngine().EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("EvaluateOnce: %v", err)
+	}
+	srv.AlertEngine().WaitNotifications()
+	activeIncs, err := st.ListActiveIncidents(context.Background())
+	if err != nil || len(activeIncs) == 0 {
+		t.Fatalf("expected active oGRAC cluster incident, got %d (err=%v)", len(activeIncs), err)
+	}
 }

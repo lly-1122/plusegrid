@@ -45,6 +45,19 @@ func BuildInstallCommands(serverURL, rawToken string) (linuxCurl, linuxDirect, w
 	return linuxCurl, linuxDirect, windowsPS
 }
 
+// BuildPullAgentCommand generates a copy-pasteable startup command for passive Pull Mode (--listen).
+func BuildPullAgentCommand(listenPort, rawToken string) string {
+	safeToken := strings.ReplaceAll(rawToken, "'", "")
+	port := strings.TrimSpace(listenPort)
+	if port == "" {
+		port = "9109"
+	}
+	if !strings.HasPrefix(port, ":") && !strings.Contains(port, ":") {
+		port = ":" + port
+	}
+	return fmt.Sprintf("chmod +x ./pulsegrid-agent && ./pulsegrid-agent --listen '%s' --token '%s' --db-mode auto", port, safeToken)
+}
+
 // RenderInstallScript returns a hardened Linux systemd installation script for pulsegrid-agent.
 func RenderInstallScript(serverURL, token string) (string, error) {
 	if token != "" && !safeTokenPattern.MatchString(token) {

@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // User represents an administrator account.
 type User struct {
@@ -23,23 +26,69 @@ type Session struct {
 	UserAgent string `json:"user_agent"`
 }
 
-// HostConfig holds read-only agent collection or Prometheus pull settings.
+// HostConfig holds read-only agent collection, passive agent pull, or Prometheus pull settings.
 type HostConfig struct {
 	IntervalSec   int      `json:"interval_sec"`
 	DockerEnabled bool     `json:"docker_enabled"`
 	LogPaths      []string `json:"log_paths,omitempty"`
 
-	// Pull-mode Prometheus exporter settings (empty SourceType or "agent" = push agent mode).
-	SourceType    string `json:"source_type,omitempty"`    // "" | "agent" | "prometheus"
-	ScrapeURL     string `json:"scrape_url,omitempty"`     // e.g. http://192.168.1.1:9100/metrics
-	ScrapeTimeout int    `json:"scrape_timeout,omitempty"` // seconds, default 8
-	WanInterface  string `json:"wan_interface,omitempty"`  // optional interface override (e.g. eth1)
-	RouterRole    string `json:"router_role,omitempty"`    // "" | "gateway" | "ap"
+	// Pull-mode settings (empty SourceType or "agent" = push agent; "agent_pull" = passive pull agent; "prometheus" = router/exporter pull).
+	SourceType      string `json:"source_type,omitempty"`       // "" | "agent" | "agent_pull" | "prometheus"
+	ScrapeURL       string `json:"scrape_url,omitempty"`        // e.g. http://192.168.1.1:9100/metrics
+	PullURL         string `json:"pull_url,omitempty"`          // e.g. http://192.0.2.10:9109
+	ScrapeTimeout   int    `json:"scrape_timeout,omitempty"`    // seconds, default 8 (or 10 for agent_pull)
+	ProxyURL        string `json:"proxy_url,omitempty"`         // persisted in DB; cleared by SanitizeForAPI() before HTTP JSON output
+	ProxyDisplay    string `json:"proxy_display,omitempty"`     // redacted display URL (e.g. socks5://***@host:51080)
+	ProxyScheme     string `json:"proxy_scheme,omitempty"`      // socks5 | socks5h | http
+	HasProxy        bool   `json:"has_proxy,omitempty"`         // true when ProxyURL is configured
+	HasProxyAuth    bool   `json:"has_proxy_auth,omitempty"`    // true when ProxyURL contains userinfo
+	UseDefaultProxy bool   `json:"use_default_proxy,omitempty"` // reuse PG_DEFAULT_PROXY_URL when ProxyURL is empty
+	DBEnabled       bool   `json:"db_enabled,omitempty"`        // marks this host as an expected database/oGRAC instance
+	WanInterface    string `json:"wan_interface,omitempty"`     // optional interface override (e.g. eth1)
+	RouterRole      string `json:"router_role,omitempty"`       // "" | "gateway" | "ap"
 }
 
 // IsPrometheusPull returns true when this host is scraped via Prometheus HTTP pull instead of push agent.
 func (c HostConfig) IsPrometheusPull() bool {
 	return c.SourceType == "prometheus"
+}
+
+// IsAgentPull returns true when pulsegrid-server actively pulls snapshots from a passive pulsegrid-agent (--listen).
+func (c HostConfig) IsAgentPull() bool {
+	return c.SourceType == "agent_pull"
+}
+
+// PopulateProxyMetadata fills masked proxy display fields from ProxyURL without clearing ProxyURL.
+func (c *HostConfig) PopulateProxyMetadata() {
+	display, scheme, hasAuth := MaskProxyURL(c.ProxyURL)
+	c.ProxyDisplay = display
+	c.ProxyScheme = scheme
+	c.HasProxy = strings.TrimSpace(c.ProxyURL) != ""
+	c.HasProxyAuth = hasAuth
+}
+
+// SanitizedForAPI returns a copy of HostConfig with masked proxy display populated and raw ProxyURL stripped.
+func (c HostConfig) SanitizedForAPI() HostConfig {
+	cp := c
+	cp.PopulateProxyMetadata()
+	cp.ProxyURL = ""
+	return cp
+}
+
+// ForStorage strips derived display-only fields before persisting config_json to SQLite.
+func (c HostConfig) ForStorage() HostConfig {
+	cp := c
+	cp.ProxyDisplay = ""
+	cp.ProxyScheme = ""
+	cp.HasProxy = false
+	cp.HasProxyAuth = false
+	return cp
+}
+
+// IsMaskedProxyPlaceholder reports whether raw contains a masked credential placeholder ("***")
+// that should not overwrite an existing stored proxy URL on PATCH.
+func IsMaskedProxyPlaceholder(raw string) bool {
+	return strings.Contains(raw, "***")
 }
 
 // DefaultHostConfig returns safe defaults for newly registered hosts.
@@ -193,9 +242,24 @@ type HostOverview struct {
 	Host
 	Latest            *HostMetricPoint `json:"latest,omitempty"`
 	Router            *RouterSummary   `json:"router,omitempty"`
+	Database          *DBSummary       `json:"database,omitempty"`
 	ContainersTotal   int              `json:"containers_total"`
 	ContainersRunning int              `json:"containers_running"`
 	Health            string           `json:"health"` // healthy | warning | offline | pending
+}
+
+// SanitizedForAPI strips raw ProxyURL secrets from Host while preserving masked proxy metadata.
+func (h Host) SanitizedForAPI() Host {
+	cp := h
+	cp.Config = h.Config.SanitizedForAPI()
+	return cp
+}
+
+// SanitizedForAPI strips raw ProxyURL secrets from HostOverview while preserving masked proxy metadata.
+func (ov HostOverview) SanitizedForAPI() HostOverview {
+	cp := ov
+	cp.Host = ov.Host.SanitizedForAPI()
+	return cp
 }
 
 // HostMetaUpdate holds host hardware/OS metadata sent by the agent.
@@ -226,11 +290,16 @@ func ComputeHostStatus(lastSeenAt int64, now time.Time, offlineAfter time.Durati
 
 // ComputeHostHealth classifies a host for the 5-second summary banner.
 func ComputeHostHealth(status string, latest *HostMetricPoint) string {
-	return ComputeHostHealthWithRouter(status, latest, nil)
+	return ComputeHostHealthWithSubsystems(status, latest, nil, nil)
 }
 
 // ComputeHostHealthWithRouter classifies host health incorporating router guard & conntrack status.
 func ComputeHostHealthWithRouter(status string, latest *HostMetricPoint, router *RouterSummary) string {
+	return ComputeHostHealthWithSubsystems(status, latest, router, nil)
+}
+
+// ComputeHostHealthWithSubsystems classifies host health incorporating router and database status.
+func ComputeHostHealthWithSubsystems(status string, latest *HostMetricPoint, router *RouterSummary, db *DBSummary) string {
 	switch status {
 	case "pending":
 		return "pending"
@@ -250,6 +319,11 @@ func ComputeHostHealthWithRouter(status string, latest *HostMetricPoint, router 
 			return "warning"
 		}
 		if router.Role == "ap" && router.WifiRadioUp == 0 {
+			return "warning"
+		}
+	}
+	if db != nil {
+		if db.Status == "down" || db.Status == "degraded" || db.ConnUsagePct >= 85 || (db.HasOGRAC && !db.CMSHealthy) {
 			return "warning"
 		}
 	}

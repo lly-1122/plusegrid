@@ -490,6 +490,60 @@ func (s *Store) migrate(ctx context.Context) error {
 			PRIMARY KEY (host_id, bucket_ts)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_router_metrics_1h_ts ON router_metrics_1h(bucket_ts);`,
+
+		`CREATE TABLE IF NOT EXISTS db_latest_snapshot (
+			host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+			ts INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			engine TEXT NOT NULL DEFAULT '',
+			version TEXT NOT NULL DEFAULT '',
+			role TEXT NOT NULL DEFAULT '',
+			read_only INTEGER NOT NULL DEFAULT 0,
+			scrape_ms INTEGER NOT NULL DEFAULT 0,
+			scrape_error TEXT NOT NULL DEFAULT '',
+			param_total INTEGER NOT NULL DEFAULT 0,
+			param_drift_count INTEGER NOT NULL DEFAULT 0,
+			has_ograc INTEGER NOT NULL DEFAULT 0,
+			cms_healthy INTEGER NOT NULL DEFAULT 1,
+			point_json TEXT NOT NULL DEFAULT '{}',
+			snapshot_json TEXT NOT NULL DEFAULT '{}'
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS db_metrics_raw (
+			host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+			ts INTEGER NOT NULL,
+			up INTEGER NOT NULL DEFAULT 0,
+			ping_ms REAL NOT NULL DEFAULT 0,
+			sessions_total INTEGER NOT NULL DEFAULT 0,
+			sessions_active INTEGER NOT NULL DEFAULT 0,
+			sessions_idle_in_tx INTEGER NOT NULL DEFAULT 0,
+			sessions_waiting INTEGER NOT NULL DEFAULT 0,
+			max_connections INTEGER NOT NULL DEFAULT 0,
+			conn_usage_pct REAL NOT NULL DEFAULT 0,
+			tps_commit REAL NOT NULL DEFAULT 0,
+			tps_rollback REAL NOT NULL DEFAULT 0,
+			qps REAL NOT NULL DEFAULT 0,
+			cache_hit_pct REAL NOT NULL DEFAULT 0,
+			slow_queries INTEGER NOT NULL DEFAULT 0,
+			deadlocks_delta INTEGER NOT NULL DEFAULT 0,
+			db_size_bytes INTEGER NOT NULL DEFAULT 0,
+			dss_used_pct REAL NOT NULL DEFAULT 0,
+			read_only INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (host_id, ts)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_db_metrics_raw_ts ON db_metrics_raw(ts);`,
+
+		`CREATE TABLE IF NOT EXISTS db_param_changes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+			ts INTEGER NOT NULL,
+			category TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT '',
+			param_name TEXT NOT NULL,
+			old_value TEXT NOT NULL DEFAULT '',
+			new_value TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_db_param_changes_host_ts ON db_param_changes(host_id, ts DESC, id DESC);`,
 	}
 
 	for _, stmt := range stmts {
@@ -702,6 +756,7 @@ func (s *Store) CreateHost(ctx context.Context, h Host) (Host, error) {
 	if h.IPAddrs == nil {
 		h.IPAddrs = []string{}
 	}
+	h.Config = h.Config.ForStorage()
 	h.ConfigETag = ComputeConfigETag(h.Config)
 
 	tagsJSON, _ := json.Marshal(h.Tags)
@@ -722,6 +777,7 @@ func (s *Store) CreateHost(ctx context.Context, h Host) (Host, error) {
 	if err != nil {
 		return Host{}, err
 	}
+	h.Config.PopulateProxyMetadata()
 	return h, nil
 }
 
@@ -747,6 +803,7 @@ func scanHost(row interface{ Scan(dest ...any) error }) (Host, error) {
 	_ = json.Unmarshal([]byte(tagsJSON), &h.Tags)
 	h.Config = DefaultHostConfig()
 	_ = json.Unmarshal([]byte(cfgJSON), &h.Config)
+	h.Config.PopulateProxyMetadata()
 	if h.IPAddrs == nil {
 		h.IPAddrs = []string{}
 	}
@@ -790,6 +847,7 @@ func (s *Store) UpdateHostSettings(ctx context.Context, id, name string, tags []
 	if cfg.IntervalSec > 300 {
 		cfg.IntervalSec = 300
 	}
+	cfg = cfg.ForStorage()
 	etag := ComputeConfigETag(cfg)
 	tagsJSON, _ := json.Marshal(tags)
 	cfgJSON, _ := json.Marshal(cfg)
@@ -1188,6 +1246,10 @@ func (s *Store) ListHostOverviews(ctx context.Context, now time.Time, offlineAft
 	if err != nil {
 		return nil, err
 	}
+	dbSnaps, err := s.ListAllDBSnapshots(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]HostOverview, 0, len(hosts))
 	for _, h := range hosts {
@@ -1200,13 +1262,18 @@ func (s *Store) ListHostOverviews(ctx context.Context, now time.Time, offlineAft
 				rSum = rs.ToSummary()
 			}
 		}
+		var dbSum *DBSummary
+		if ds, ok := dbSnaps[h.ID]; ok {
+			dbSum = ds.ToSummary()
+		}
 		out = append(out, HostOverview{
 			Host:              h,
 			Latest:            latest,
 			Router:            rSum,
+			Database:          dbSum,
 			ContainersTotal:   cc.total,
 			ContainersRunning: cc.running,
-			Health:            ComputeHostHealthWithRouter(h.Status, latest, rSum),
+			Health:            ComputeHostHealthWithSubsystems(h.Status, latest, rSum, dbSum),
 		})
 	}
 	return out, nil
@@ -1268,14 +1335,19 @@ func (s *Store) GetHostOverview(ctx context.Context, id string, now time.Time, o
 			rSum = rs.ToSummary()
 		}
 	}
+	var dbSum *DBSummary
+	if ds, err := s.GetDBSnapshot(ctx, id); err == nil {
+		dbSum = ds.ToSummary()
+	}
 
 	return HostOverview{
 		Host:              h,
 		Latest:            latest,
 		Router:            rSum,
+		Database:          dbSum,
 		ContainersTotal:   tot,
 		ContainersRunning: int(run.Int64),
-		Health:            ComputeHostHealthWithRouter(h.Status, latest, rSum),
+		Health:            ComputeHostHealthWithSubsystems(h.Status, latest, rSum, dbSum),
 	}, nil
 }
 

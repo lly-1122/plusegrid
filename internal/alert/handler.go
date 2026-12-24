@@ -860,7 +860,8 @@ func currentActor(r *http.Request) string {
 func entityTypeForRuleType(ruleType string) (string, error) {
 	switch ruleType {
 	case store.RuleTypeHostOffline, store.RuleTypeHostCPU, store.RuleTypeHostMem, store.RuleTypeHostDisk,
-		store.RuleTypeRouterConntrack, store.RuleTypeRouterSoftIRQ, store.RuleTypeRouterGuard:
+		store.RuleTypeRouterConntrack, store.RuleTypeRouterSoftIRQ, store.RuleTypeRouterGuard,
+		store.RuleTypeDBDown, store.RuleTypeDBConnections, store.RuleTypeDBOGRACCluster:
 		return store.EntityTypeHost, nil
 	case store.RuleTypeContainerAbnormal:
 		return store.EntityTypeContainer, nil
@@ -885,9 +886,9 @@ func validateAlertRule(r store.AlertRule) error {
 		return errors.New("duration_sec must be between 0 and 86400")
 	}
 	switch r.RuleType {
-	case store.RuleTypeHostCPU, store.RuleTypeHostMem, store.RuleTypeHostDisk, store.RuleTypeRouterSoftIRQ:
+	case store.RuleTypeHostCPU, store.RuleTypeHostMem, store.RuleTypeHostDisk, store.RuleTypeRouterSoftIRQ, store.RuleTypeDBConnections:
 		if r.Threshold <= 0 || r.Threshold > 100 {
-			return errors.New("threshold for host resource rule must be between 1 and 100")
+			return errors.New("threshold for percentage rule must be between 1 and 100")
 		}
 	case store.RuleTypeRouterConntrack:
 		if r.Threshold < 100 || r.Threshold > 1000000 {

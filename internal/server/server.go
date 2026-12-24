@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pulsegrid/pulsegrid/internal/agentpull"
 	"github.com/pulsegrid/pulsegrid/internal/alert"
 	"github.com/pulsegrid/pulsegrid/internal/auth"
 	"github.com/pulsegrid/pulsegrid/internal/config"
@@ -41,6 +42,7 @@ type Server struct {
 	reportAPI   *report.Handler
 	scheduler   *monitor.Scheduler
 	promScraper *promscrape.Scheduler
+	agentPuller *agentpull.Scheduler
 	alertEngine *alert.Engine
 	broker      *EventBroker
 	logger      *slog.Logger
@@ -65,7 +67,8 @@ func New(cfg config.Config, st *store.Store, authSvc *auth.Service, logger *slog
 	}, logger)
 	hostHandler := host.NewHandler(st, cfg, logger)
 	promScraper := promscrape.NewScheduler(st, promscrape.Options{
-		MaxConcurrency: 4,
+		DefaultProxyURL: cfg.DefaultProxyURL,
+		MaxConcurrency:  4,
 		TickInterval:   5 * time.Second,
 		OnHostUpdated: func(hostID string) {
 			broker.Publish(SSEEvent{
@@ -77,6 +80,20 @@ func New(cfg config.Config, st *store.Store, authSvc *auth.Service, logger *slog
 		Logger: logger,
 	})
 	hostHandler.SetPromScraper(promScraper)
+	agentPuller := agentpull.NewScheduler(st, agentpull.Options{
+		DefaultProxyURL: cfg.DefaultProxyURL,
+		MaxConcurrency:  6,
+		TickInterval:    3 * time.Second,
+		OnHostUpdated: func(hostID string) {
+			broker.Publish(SSEEvent{
+				Type:   "host_update",
+				HostID: hostID,
+				TS:     time.Now().Unix(),
+			})
+		},
+		Logger: logger,
+	})
+	hostHandler.SetAgentPuller(agentPuller)
 
 	notifyLang := cfg.NotifyLang
 	if st != nil {
@@ -110,6 +127,7 @@ func New(cfg config.Config, st *store.Store, authSvc *auth.Service, logger *slog
 		hostAPI:     hostHandler,
 		reportAPI:   report.NewHandler(st, cfg.OfflineAfter, notifyLang),
 		promScraper: promScraper,
+		agentPuller: agentPuller,
 		alertEngine: alertEngine,
 		broker:      broker,
 		logger:      logger,
@@ -159,6 +177,9 @@ func (s *Server) StartBackground(ctx context.Context) {
 	if s.promScraper != nil {
 		s.promScraper.Start(ctx)
 	}
+	if s.agentPuller != nil {
+		s.agentPuller.Start(ctx)
+	}
 	if s.alertEngine != nil {
 		s.alertEngine.Start(ctx)
 	}
@@ -168,6 +189,9 @@ func (s *Server) StartBackground(ctx context.Context) {
 func (s *Server) WaitBackground() {
 	if s.promScraper != nil {
 		s.promScraper.Wait()
+	}
+	if s.agentPuller != nil {
+		s.agentPuller.Wait()
 	}
 	if s.alertEngine != nil {
 		s.alertEngine.Wait()
@@ -217,6 +241,7 @@ func (s *Server) buildRouter() http.Handler {
 	}
 	mux.Handle("GET /api/v1/hosts", protect(s.hostAPI.HandleList))
 	mux.Handle("POST /api/v1/hosts", protect(s.hostAPI.HandleCreate))
+	mux.Handle("POST /api/v1/hosts/test-pull", protect(s.hostAPI.HandleTestPull))
 	mux.Handle("GET /api/v1/hosts/{id}", protect(s.hostAPI.HandleGet))
 	mux.Handle("PATCH /api/v1/hosts/{id}", protect(s.hostAPI.HandleUpdate))
 	mux.Handle("DELETE /api/v1/hosts/{id}", protect(s.hostAPI.HandleDelete))
@@ -225,6 +250,11 @@ func (s *Server) buildRouter() http.Handler {
 	mux.Handle("GET /api/v1/hosts/{id}/metrics", protect(s.hostAPI.HandleMetrics))
 	mux.Handle("GET /api/v1/hosts/{id}/containers", protect(s.hostAPI.HandleContainers))
 	mux.Handle("GET /api/v1/hosts/{id}/containers/{cid}/metrics", protect(s.hostAPI.HandleContainerMetrics))
+
+	// Protected Database & openGauss / oGRAC endpoints
+	mux.Handle("GET /api/v1/databases", protect(s.hostAPI.HandleListDatabases))
+	mux.Handle("GET /api/v1/databases/{id}", protect(s.hostAPI.HandleGetDatabase))
+	mux.Handle("GET /api/v1/databases/{id}/metrics", protect(s.hostAPI.HandleDatabaseMetrics))
 
 	// Protected Uptime & SSL monitor endpoints (Phase 2)
 	mux.Handle("GET /api/v1/monitors", protect(s.monitorAPI.HandleList))

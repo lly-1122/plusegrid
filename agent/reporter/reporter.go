@@ -72,8 +72,13 @@ func (c *Client) BufferedLen() int {
 // FlushMetrics sends all buffered host metrics plus latest container snapshot using Gzip compression.
 // If sending fails, buffered points remain queued for retry.
 func (c *Client) FlushMetrics(ctx context.Context, meta *store.HostMetaUpdate, containers []store.ContainerMetric, hasContainers bool) error {
+	return c.FlushMetricsWithDB(ctx, meta, containers, hasContainers, nil)
+}
+
+// FlushMetricsWithDB sends buffered host metrics, containers, and optional database telemetry using Gzip compression.
+func (c *Client) FlushMetricsWithDB(ctx context.Context, meta *store.HostMetaUpdate, containers []store.ContainerMetric, hasContainers bool, dbSnap *store.DBSnapshot) error {
 	c.mu.Lock()
-	if len(c.buf) == 0 && !hasContainers {
+	if len(c.buf) == 0 && !hasContainers && dbSnap == nil {
 		c.mu.Unlock()
 		return nil
 	}
@@ -86,6 +91,7 @@ func (c *Client) FlushMetrics(ctx context.Context, meta *store.HostMetaUpdate, c
 		Metrics:       batch,
 		Containers:    containers,
 		HasContainers: hasContainers,
+		DBSnapshot:    dbSnap,
 	}
 
 	var respBody struct {
