@@ -307,6 +307,8 @@ func (c *DBCollector) Collect(ctx context.Context) *store.DBSnapshot {
 	for _, item := range fileParams {
 		params = append(params, item)
 	}
+	snap.Payload.Params = params
+	snap.ReconcileParamDrift()
 	sort.Slice(params, func(i, j int) bool {
 		// Sort drifted items first, then by category & name for effortless inspection.
 		if params[i].Drift != params[j].Drift {

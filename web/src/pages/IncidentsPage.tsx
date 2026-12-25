@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -16,6 +16,19 @@ import {
 import { api, formatClock } from '../api/client';
 import { ChannelFormModal } from '../components/ChannelFormModal';
 import { RuleFormModal } from '../components/RuleFormModal';
+import {
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  IconButton,
+  Modal,
+  PageHeader,
+  SearchInput,
+  Segmented,
+  Switch,
+  Toolbar,
+  UnderlineTabs,
+} from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText, localizeRuleName } from '../i18n/incidentText';
 import type {
@@ -47,6 +60,12 @@ const EMPTY_SUMMARY: IncidentSummary = {
   avg_mttr_24h_sec: 0,
 };
 
+type PendingConfirm =
+  | null
+  | { kind: 'rule'; id: string; name: string }
+  | { kind: 'channel'; id: string; name: string }
+  | { kind: 'silence'; id: string; name: string };
+
 export function IncidentsPage({
   liveTick,
   networkDeviceIds,
@@ -70,6 +89,7 @@ export function IncidentsPage({
 
   const [summary, setSummary] = useState<IncidentSummary>(EMPTY_SUMMARY);
   const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'open' | 'acknowledged' | 'resolved'>('all');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'critical' | 'warning'>('all');
   const [loadingIncidents, setLoadingIncidents] = useState(true);
@@ -85,10 +105,14 @@ export function IncidentsPage({
   const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; msg: string }>>({});
 
   const [silences, setSilences] = useState<Silence[]>([]);
+  const [showCreateSilence, setShowCreateSilence] = useState(false);
   const [newSilName, setNewSilName] = useState('');
   const [newSilDuration, setNewSilDuration] = useState(60);
   const [newSilComment, setNewSilComment] = useState('');
   const [creatingSil, setCreatingSil] = useState(false);
+
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const loadIncidents = useCallback(async () => {
     try {
@@ -136,6 +160,21 @@ export function IncidentsPage({
     }
   }, [subTab, loadRules, loadChannels, loadSilences]);
 
+  const filteredIncidents = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return incidents;
+    return incidents.filter((inc) => {
+      const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
+      const loc = localizeIncidentText(inc, locale, isNet);
+      return (
+        loc.title.toLowerCase().includes(q) ||
+        loc.summary.toLowerCase().includes(q) ||
+        inc.entity_name.toLowerCase().includes(q) ||
+        inc.title.toLowerCase().includes(q)
+      );
+    });
+  }, [incidents, search, networkDeviceIds, locale]);
+
   const handleAck = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     setBusyId(id);
@@ -165,18 +204,8 @@ export function IncidentsPage({
     await loadRules();
   };
 
-  const handleDeleteRule = async (id: string) => {
-    await api.deleteAlertRule(id);
-    await loadRules();
-  };
-
   const handleToggleChannel = async (ch: NotificationChannel) => {
     await api.updateAlertChannel(ch.id, { enabled: !ch.enabled });
-    await loadChannels();
-  };
-
-  const handleDeleteChannel = async (id: string) => {
-    await api.deleteAlertChannel(id);
     await loadChannels();
   };
 
@@ -210,6 +239,8 @@ export function IncidentsPage({
       });
       setNewSilName('');
       setNewSilComment('');
+      setNewSilDuration(60);
+      setShowCreateSilence(false);
       await loadSilences();
       onChanged();
     } finally {
@@ -217,10 +248,25 @@ export function IncidentsPage({
     }
   };
 
-  const handleDeleteSilence = async (id: string) => {
-    await api.deleteSilence(id);
-    await loadSilences();
-    onChanged();
+  const executeConfirm = async () => {
+    if (!pendingConfirm) return;
+    setConfirmBusy(true);
+    try {
+      if (pendingConfirm.kind === 'rule') {
+        await api.deleteAlertRule(pendingConfirm.id);
+        await loadRules();
+      } else if (pendingConfirm.kind === 'channel') {
+        await api.deleteAlertChannel(pendingConfirm.id);
+        await loadChannels();
+      } else if (pendingConfirm.kind === 'silence') {
+        await api.deleteSilence(pendingConfirm.id);
+        await loadSilences();
+        onChanged();
+      }
+      setPendingConfirm(null);
+    } finally {
+      setConfirmBusy(false);
+    }
   };
 
   const jumpToEntity = (e: React.MouseEvent, inc: Incident) => {
@@ -282,74 +328,65 @@ export function IncidentsPage({
   const hasCritical = summary.critical > 0;
   const hasActive = summary.active_total > 0;
 
+  // Single contextual primary CTA in PageHeader (hidden on empty states that show their own CTA)
+  const pageHeaderAction =
+    subTab === 'rules' ? (
+      <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => setEditingRule(null)}>
+        {t('inc.addRule')}
+      </Button>
+    ) : subTab === 'channels' && channels.length > 0 ? (
+      <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => setEditingChannel(null)}>
+        {t('inc.addChannel')}
+      </Button>
+    ) : subTab === 'silences' && silences.length > 0 ? (
+      <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => setShowCreateSilence(true)}>
+        {t('inc.addSilence')}
+      </Button>
+    ) : undefined;
+
   return (
     <div className="max-w-[1380px] mx-auto space-y-5">
-      {/* Flush Underline Sub-Tabs */}
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--pg-border)]">
-        <div className="flex items-center gap-6 overflow-x-auto -mb-px">
-          {(
-            [
-              ['incidents', t('inc.tab.incidents'), summary.active_total > 0 ? String(summary.active_total) : undefined],
-              ['rules', t('inc.tab.rules'), undefined],
-              ['channels', t('inc.tab.channels'), undefined],
-              ['silences', t('inc.tab.silences'), undefined],
-            ] as const
-          ).map(([id, label, badge]) => {
-            const active = subTab === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setSubTab(id)}
-                className={`relative pb-3 pt-1 text-[13.5px] flex items-center gap-2 transition-colors duration-150 whitespace-nowrap border-b-2 ${
-                  active
-                    ? 'border-[var(--pg-accent)] text-[var(--pg-text)] font-medium'
-                    : 'border-transparent text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)] font-normal'
-                }`}
-              >
-                {label}
-                {badge && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono font-semibold tabular-nums leading-none ${
-                      hasCritical
-                        ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
-                        : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
-                    }`}
-                  >
-                    {badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+      <PageHeader
+        compact
+        title={t('nav.incidents')}
+        subtitle={t('page.sub.incidents')}
+        actions={pageHeaderAction}
+      />
 
-        <div className="flex items-center gap-2 pb-2">
-          {subTab === 'rules' && (
-            <button
-              onClick={() => setEditingRule(null)}
-              className="pg-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" /> {t('inc.addRule')}
-            </button>
-          )}
-          {subTab === 'channels' && (
-            <button
-              onClick={() => setEditingChannel(null)}
-              className="pg-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" /> {t('inc.addChannel')}
-            </button>
-          )}
-        </div>
-      </div>
+      {/* Gliding Underline Sub-Tabs */}
+      <UnderlineTabs
+        value={subTab}
+        onChange={setSubTab}
+        items={[
+          {
+            id: 'incidents',
+            label: t('inc.tab.incidents'),
+            badge:
+              summary.active_total > 0 ? (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono font-semibold tabular-nums leading-none ${
+                    hasCritical
+                      ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
+                      : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
+                  }`}
+                >
+                  {summary.active_total}
+                </span>
+              ) : undefined,
+          },
+          { id: 'rules', label: t('inc.tab.rules') },
+          { id: 'channels', label: t('inc.tab.channels') },
+          { id: 'silences', label: t('inc.tab.silences') },
+        ]}
+      />
 
       {/* TAB 1: INCIDENTS */}
       {subTab === 'incidents' && (
         <div className="space-y-5">
-          {/* Unified Operational Posture Summary Ribbon */}
+          {/* Deduplicated Operational Posture Summary Ribbon (no repeated active KPI) */}
           <section className="pg-card pg-hero rounded-2xl overflow-hidden">
             <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--pg-border-subtle)]">
-              <div className="lg:col-span-5 px-5 py-4 flex items-center gap-3.5">
+              <div className="lg:col-span-7 px-5 py-4 flex items-center gap-3.5">
                 <div
                   className={`w-9 h-9 rounded-xl shrink-0 flex items-center justify-center ${
                     hasCritical
@@ -383,32 +420,12 @@ export function IncidentsPage({
                 </div>
               </div>
 
-              <div className="lg:col-span-7 grid grid-cols-3 divide-x divide-[var(--pg-border-subtle)]">
-                <div className="px-5 py-4">
-                  <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
-                    {t('inc.kpi.active')}
-                  </div>
-                  <div
-                    className={`text-[30px] font-semibold tracking-tight tabular-nums mt-1 leading-tight ${
-                      hasCritical
-                        ? 'text-[var(--pg-danger)]'
-                        : hasActive
-                          ? 'text-[var(--pg-warn)]'
-                          : 'text-[var(--pg-text)]'
-                    }`}
-                  >
-                    {summary.active_total}
-                  </div>
-                  <div className="text-[11px] text-[var(--pg-text-muted)] mt-1 tabular-nums truncate">
-                    {t('inc.kpi.openAcked', { open: summary.open, acked: summary.acknowledged })}
-                  </div>
-                </div>
-
+              <div className="lg:col-span-5 grid grid-cols-2 divide-x divide-[var(--pg-border-subtle)]">
                 <div className="px-5 py-4">
                   <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
                     {t('inc.kpi.triggered24h')}
                   </div>
-                  <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+                  <div className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
                     {summary.triggered_24h}
                   </div>
                   <div className="text-[11px] text-[var(--pg-text-muted)] mt-1 truncate">
@@ -420,7 +437,7 @@ export function IncidentsPage({
                   <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
                     {t('inc.kpi.avgMttr')}
                   </div>
-                  <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+                  <div className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
                     {summary.avg_mttr_24h_sec > 0 ? formatDurationSec(summary.avg_mttr_24h_sec) : '—'}
                   </div>
                   <div className="text-[11px] text-[var(--pg-text-muted)] mt-1 truncate">
@@ -433,57 +450,51 @@ export function IncidentsPage({
 
           {/* Unified Filter Toolbar + Incident Table */}
           <section className="pg-card rounded-2xl overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5 text-xs overflow-x-auto">
-                {(['all', 'active', 'open', 'acknowledged', 'resolved'] as const).map((s) => {
-                  const selected = statusFilter === s;
-                  return (
-                    <button
-                      key={s}
-                      onClick={() => setStatusFilter(s)}
-                      className={`px-2.5 py-1 rounded-md transition-colors duration-150 whitespace-nowrap ${
-                        selected
-                          ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-                          : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)] font-normal'
-                      }`}
-                    >
-                      {s === 'all' ? t('common.all') : statusLabel(s)}
-                    </button>
-                  );
-                })}
-              </div>
+            <Toolbar
+              left={
+                <>
+                  <SearchInput
+                    value={search}
+                    onChange={setSearch}
+                    placeholder={t('inc.searchPlaceholder')}
+                    className="w-full sm:w-56"
+                  />
+                  <Segmented
+                    size="md"
+                    value={statusFilter}
+                    onChange={setStatusFilter}
+                    options={(['all', 'active', 'open', 'acknowledged', 'resolved'] as const).map((s) => ({
+                      value: s,
+                      label: s === 'all' ? t('common.all') : statusLabel(s),
+                    }))}
+                  />
+                </>
+              }
+              right={
+                <>
+                  <Segmented
+                    size="md"
+                    value={severityFilter}
+                    onChange={setSeverityFilter}
+                    options={(['all', 'critical', 'warning'] as const).map((sev) => ({
+                      value: sev,
+                      label: sev === 'all' ? t('inc.severityAll') : severityLabel(sev),
+                    }))}
+                  />
+                  <span className="hidden sm:inline text-xs text-[var(--pg-text-muted)] tabular-nums whitespace-nowrap">
+                    {t('inc.resultCount', { n: filteredIncidents.length })}
+                  </span>
+                </>
+              }
+            />
 
-              <div className="flex items-center gap-3">
-                <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5 text-xs">
-                  {(['all', 'critical', 'warning'] as const).map((sev) => {
-                    const selected = severityFilter === sev;
-                    return (
-                      <button
-                        key={sev}
-                        onClick={() => setSeverityFilter(sev)}
-                        className={`px-2.5 py-1 rounded-md transition-colors duration-150 whitespace-nowrap ${
-                          selected
-                            ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-                            : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)] font-normal'
-                        }`}
-                      >
-                        {sev === 'all' ? t('inc.severityAll') : severityLabel(sev)}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span className="hidden sm:inline text-xs text-[var(--pg-text-secondary)] tabular-nums whitespace-nowrap">
-                  {t('inc.resultCount', { n: incidents.length })}
-                </span>
-              </div>
-            </div>
-
-            {!loadingIncidents && incidents.length > 0 && (
-              <div className="hidden lg:grid lg:grid-cols-[108px_minmax(0,1fr)_116px_144px] gap-4 px-5 py-2 border-b border-[var(--pg-border-subtle)] bg-[var(--pg-canvas)]/35 text-[11px] font-medium text-[var(--pg-text-muted)]">
+            {!loadingIncidents && filteredIncidents.length > 0 && (
+              <div className="hidden lg:grid lg:grid-cols-[100px_minmax(0,1fr)_96px_104px_184px] gap-3 px-5 py-2 border-b border-[var(--pg-border-subtle)] bg-[var(--pg-canvas)]/35 text-[11px] font-medium text-[var(--pg-text-muted)]">
                 <div>{t('inc.col.status')}</div>
                 <div>{t('inc.col.incident')}</div>
                 <div>{t('inc.col.duration')}</div>
                 <div className="text-right">{t('inc.col.triggered')}</div>
+                <div className="text-right">{t('inc.col.actions')}</div>
               </div>
             )}
 
@@ -491,15 +502,16 @@ export function IncidentsPage({
               <div className="py-12 text-center text-xs text-[var(--pg-text-secondary)]">
                 {t('inc.loading')}
               </div>
-            ) : incidents.length === 0 ? (
-              <div className="py-12 px-6 text-center space-y-2">
-                <CheckCircle2 className="w-7 h-7 text-[var(--pg-ok)] mx-auto" />
-                <div className="text-sm font-medium text-[var(--pg-text)]">{t('inc.emptyTitle')}</div>
-                <p className="text-xs text-[var(--pg-text-secondary)]">{t('inc.emptyDesc')}</p>
-              </div>
+            ) : filteredIncidents.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<CheckCircle2 className="w-5 h-5 text-[var(--pg-ok)]" />}
+                title={t('inc.emptyTitle')}
+                description={t('inc.emptyDesc')}
+              />
             ) : (
               <div className="divide-y divide-[var(--pg-border-subtle)]">
-                {incidents.map((inc) => {
+                {filteredIncidents.map((inc) => {
                   const isBusy = busyId === inc.id;
                   const isResolved = inc.status === 'resolved';
                   const isCritical = inc.severity === 'critical';
@@ -511,7 +523,7 @@ export function IncidentsPage({
                     <div
                       key={inc.id}
                       onClick={() => onSelectIncident(inc.id)}
-                      className={`group relative px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] cursor-pointer transition-colors duration-150 grid grid-cols-1 lg:grid-cols-[108px_minmax(0,1fr)_116px_144px] gap-2.5 lg:gap-4 items-start lg:items-center ${
+                      className={`group relative px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] cursor-pointer transition-colors duration-150 grid grid-cols-1 lg:grid-cols-[100px_minmax(0,1fr)_96px_104px_184px] gap-2.5 lg:gap-3 items-start lg:items-center ${
                         !isResolved
                           ? isCritical
                             ? 'before:absolute before:left-0 before:inset-y-2.5 before:w-[2.5px] before:rounded-r before:bg-[var(--pg-danger-solid)]'
@@ -520,19 +532,17 @@ export function IncidentsPage({
                       }`}
                     >
                       {/* Column 1: Status & Severity */}
-                      <div className="flex lg:flex-col items-center lg:items-start gap-2.5 lg:gap-1 min-w-0">
+                      <div className="flex lg:flex-col items-center lg:items-start gap-2 lg:gap-1 min-w-0">
                         {isResolved ? (
                           <>
                             <span className="inline-flex items-center gap-1.5 text-xs text-[var(--pg-text-secondary)] whitespace-nowrap">
                               <span className="w-1.5 h-1.5 rounded-full bg-[var(--pg-ok-solid)]/65 shrink-0" />
                               {statusLabel('resolved')}
                             </span>
-                            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--pg-text-muted)] whitespace-nowrap">
                               <span
                                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                  isCritical
-                                    ? 'bg-[var(--pg-danger-solid)]/60'
-                                    : 'bg-[var(--pg-warn-solid)]/60'
+                                  isCritical ? 'bg-[var(--pg-danger-solid)]/60' : 'bg-[var(--pg-warn-solid)]/60'
                                 }`}
                               />
                               {severityLabel(inc.severity)}
@@ -541,7 +551,7 @@ export function IncidentsPage({
                         ) : (
                           <>
                             <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap ${
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
                                 inc.status === 'acknowledged'
                                   ? 'bg-[var(--pg-info-soft)] text-[var(--pg-info)]'
                                   : 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
@@ -557,7 +567,7 @@ export function IncidentsPage({
                               {statusLabel(inc.status)}
                             </span>
                             <span
-                              className={`text-[11px] font-medium pl-0.5 whitespace-nowrap ${
+                              className={`text-[11px] font-medium pl-1 whitespace-nowrap ${
                                 isCritical ? 'text-[var(--pg-danger)]' : 'text-[var(--pg-warn)]'
                               }`}
                             >
@@ -567,29 +577,31 @@ export function IncidentsPage({
                         )}
                       </div>
 
-                      {/* Column 2: Title + Entity Chip & Full-Width Summary */}
+                      {/* Column 2: Strict Uniform 2-Line Layout (Line 1: Title; Line 2: Entity Chip + Summary) */}
                       <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                          <span
-                            title={title}
-                            className="text-[13.5px] font-medium text-[var(--pg-text)] leading-snug"
-                          >
-                            {title}
-                          </span>
+                        <div
+                          title={title}
+                          className="text-[13.5px] font-medium text-[var(--pg-text)] truncate leading-snug"
+                        >
+                          {title}
+                        </div>
+                        <div className="flex items-center gap-2 min-w-0">
                           <button
                             type="button"
                             onClick={(e) => jumpToEntity(e, inc)}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)]/85 hover:bg-[var(--pg-surface-elevated)] text-[11px] font-mono text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150 shrink-0 whitespace-nowrap"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] hover:bg-[var(--pg-border)]/60 text-[11px] font-mono text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150 shrink-0 whitespace-nowrap max-w-[220px]"
                           >
-                            {entityTypeLabel(isNet ? 'network' : inc.entity_type)} · {inc.entity_name}
-                            <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                            <span className="truncate">
+                              {entityTypeLabel(isNet ? 'network' : inc.entity_type)} · {inc.entity_name}
+                            </span>
+                            <ExternalLink className="w-2.5 h-2.5 opacity-70 shrink-0" />
                           </button>
-                        </div>
-                        <div
-                          title={desc}
-                          className="text-xs text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)] leading-relaxed line-clamp-1 transition-colors duration-150"
-                        >
-                          {desc}
+                          <span
+                            title={desc}
+                            className="text-xs text-[var(--pg-text-secondary)] truncate min-w-0 flex-1"
+                          >
+                            {desc}
+                          </span>
                         </div>
                       </div>
 
@@ -600,7 +612,7 @@ export function IncidentsPage({
                             <span className="text-xs font-medium text-[var(--pg-text-secondary)] whitespace-nowrap">
                               {inc.mttr_sec !== undefined ? formatDurationSec(inc.mttr_sec) : '—'}
                             </span>
-                            <span className="text-[11px] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                            <span className="text-[11px] text-[var(--pg-text-muted)] whitespace-nowrap">
                               {resolveReasonLabel(inc.resolve_reason)}
                             </span>
                           </>
@@ -615,38 +627,44 @@ export function IncidentsPage({
                         )}
                       </div>
 
-                      {/* Column 4: Triggered Time & Actions */}
-                      <div className="flex lg:flex-col items-center lg:items-end justify-between lg:justify-center gap-2 lg:gap-1 tabular-nums">
-                        <div className="text-left lg:text-right">
-                          <div className="text-xs text-[var(--pg-text-secondary)] whitespace-nowrap">
-                            {formatRelativeTime(inc.triggered_at)}
-                          </div>
-                          <div className="text-[11px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap mt-0.5">
-                            {formatClock(inc.triggered_at, true)}
-                          </div>
+                      {/* Column 4: Triggered Time */}
+                      <div className="text-left lg:text-right tabular-nums">
+                        <div className="text-xs text-[var(--pg-text-secondary)] whitespace-nowrap">
+                          {formatRelativeTime(inc.triggered_at)}
                         </div>
+                        <div className="text-[11px] font-mono text-[var(--pg-text-muted)] whitespace-nowrap mt-0.5">
+                          {formatClock(inc.triggered_at, true)}
+                        </div>
+                      </div>
 
-                        {!isResolved && (
-                          <div className="flex items-center gap-1.5 mt-0.5">
+                      {/* Column 5: Dedicated Actions Column (uniform 28px Button sm) */}
+                      <div
+                        className="flex items-center justify-start lg:justify-end gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {!isResolved ? (
+                          <>
                             {inc.status === 'open' && (
-                              <button
-                                type="button"
+                              <Button
+                                variant="secondary"
+                                size="sm"
                                 disabled={isBusy}
                                 onClick={(e) => handleAck(e, inc.id)}
-                                className="px-2.5 py-1 rounded-md border border-[var(--pg-border-strong)] text-[11px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] disabled:opacity-40 transition-colors duration-150 whitespace-nowrap"
                               >
-                                {t('inc.ack')}
-                              </button>
+                                {t('inc.acknowledge')}
+                              </Button>
                             )}
-                            <button
-                              type="button"
+                            <Button
+                              variant="primary"
+                              size="sm"
                               disabled={isBusy}
                               onClick={(e) => handleResolve(e, inc.id)}
-                              className="px-2.5 py-1 rounded-md bg-[var(--pg-ok-soft)] border border-[var(--pg-ok-border)] text-[11px] font-medium text-[var(--pg-ok)] disabled:opacity-40 transition-colors duration-150 whitespace-nowrap"
                             >
                               {t('inc.resolve')}
-                            </button>
-                          </div>
+                            </Button>
+                          </>
+                        ) : (
+                          <span className="text-[11px] text-[var(--pg-text-muted)]">—</span>
                         )}
                       </div>
                     </div>
@@ -662,265 +680,365 @@ export function IncidentsPage({
       {subTab === 'rules' && (
         <section className="pg-card rounded-2xl divide-y divide-[var(--pg-border-subtle)] overflow-hidden">
           {rules.length === 0 ? (
-            <div className="p-10 text-center text-xs text-[var(--pg-text-muted)]">
-              {t('inc.rulesEmpty')}
-            </div>
+            <EmptyState
+              icon={<AlertTriangle className="w-5 h-5" />}
+              title={t('inc.tab.rules')}
+              description={t('inc.rulesEmpty')}
+            />
           ) : (
-            rules.map((r) => (
-              <div
-                key={r.id}
-                className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        !r.enabled
-                          ? 'bg-[var(--pg-text-muted)]/40'
-                          : r.severity === 'critical'
-                            ? 'bg-[var(--pg-danger-solid)]'
-                            : 'bg-[var(--pg-warn-solid)]'
-                      }`}
-                    />
-                    <span
-                      className={`text-[13.5px] font-medium ${
-                        r.enabled ? 'text-[var(--pg-text)]' : 'text-[var(--pg-text-muted)]'
-                      }`}
-                    >
-                      {localizeRuleName(r, locale)}
-                    </span>
-                    <span
-                      title={ruleTypeLabel(r.rule_type)}
-                      className="px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[10px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap"
-                    >
-                      {ruleTypeShortCode(r.rule_type)}
-                    </span>
-                    <span
-                      className={`text-[11px] font-medium whitespace-nowrap ${
-                        r.severity === 'critical' ? 'text-[var(--pg-danger)]' : 'text-[var(--pg-warn)]'
-                      }`}
-                    >
-                      {severityLabel(r.severity)}
-                    </span>
-                    {r.builtin && (
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] text-[10px] whitespace-nowrap">
-                        {t('inc.builtin')}
+            rules.map((r) => {
+              const displayName = localizeRuleName(r, locale);
+              return (
+                <div
+                  key={r.id}
+                  className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          !r.enabled
+                            ? 'bg-[var(--pg-text-muted)]/40'
+                            : r.severity === 'critical'
+                              ? 'bg-[var(--pg-danger-solid)]'
+                              : 'bg-[var(--pg-warn-solid)]'
+                        }`}
+                      />
+                      <span
+                        className={`text-[13.5px] font-medium leading-snug pr-0.5 ${
+                          r.enabled ? 'text-[var(--pg-text)]' : 'text-[var(--pg-text-muted)]'
+                        }`}
+                      >
+                        {displayName}
                       </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-[var(--pg-text-muted)] font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5 pl-3.5">
-                    {r.threshold > 0 && (
+                      <span
+                        title={ruleTypeLabel(r.rule_type)}
+                        className="px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[10.5px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap shrink-0"
+                      >
+                        {ruleTypeShortCode(r.rule_type)}
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                          r.severity === 'critical' ? 'text-[var(--pg-danger)]' : 'text-[var(--pg-warn)]'
+                        }`}
+                      >
+                        {severityLabel(r.severity)}
+                      </span>
+                      {r.builtin && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] text-[10px] whitespace-nowrap shrink-0">
+                          {t('inc.builtin')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-[var(--pg-text-muted)] font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5 pl-4">
+                      {r.threshold > 0 && (
+                        <span>
+                          {t('inc.ruleThreshold', {
+                            val: `${r.threshold}${r.rule_type === 'probe_ssl' ? 'd' : r.rule_type === 'router_conntrack' ? '' : '%'}`,
+                          })}
+                        </span>
+                      )}
+                      <span>{t('inc.ruleFor', { sec: r.duration_sec })}</span>
                       <span>
-                        {t('inc.ruleThreshold', {
-                          val: `${r.threshold}${r.rule_type === 'probe_ssl' ? 'd' : r.rule_type === 'router_conntrack' ? '' : '%'}`,
-                        })}
+                        {r.channel_ids.length > 0
+                          ? t('inc.ruleChannelsSelected', { n: r.channel_ids.length })
+                          : t('inc.ruleChannelsAll')}
                       </span>
-                    )}
-                    <span>{t('inc.ruleFor', { sec: r.duration_sec })}</span>
-                    <span>
-                      {r.channel_ids.length > 0
-                        ? t('inc.ruleChannelsSelected', { n: r.channel_ids.length })
-                        : t('inc.ruleChannelsAll')}
-                    </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Switch
+                      checked={r.enabled}
+                      onChange={() => handleToggleRule(r)}
+                      label={displayName}
+                    />
+                    <IconButton
+                      label={t('common.edit')}
+                      variant="ghost"
+                      size="sm"
+                      icon={<Edit3 className="w-3.5 h-3.5" />}
+                      onClick={() => setEditingRule(r)}
+                    />
+                    <IconButton
+                      label={t('common.delete')}
+                      variant="ghost"
+                      size="sm"
+                      dangerHover
+                      icon={<Trash2 className="w-3.5 h-3.5" />}
+                      onClick={() => setPendingConfirm({ kind: 'rule', id: r.id, name: displayName })}
+                    />
                   </div>
                 </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    onClick={() => handleToggleRule(r)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors duration-150 whitespace-nowrap ${
-                      r.enabled
-                        ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] border border-[var(--pg-ok-border)]'
-                        : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-                    }`}
-                  >
-                    {r.enabled ? t('common.enabled') : t('common.disabled')}
-                  </button>
-                  <button
-                    onClick={() => setEditingRule(r)}
-                    className="p-1.5 rounded-md text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] transition-colors duration-150"
-                    title={t('common.edit')}
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => handleDeleteRule(r.id)}
-                    className="p-1.5 rounded-md text-[var(--pg-text-muted)] hover:text-[var(--pg-danger)] hover:bg-[var(--pg-surface-elevated)] transition-colors duration-150"
-                    title={t('common.delete')}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </section>
       )}
 
       {/* TAB 3: CHANNELS */}
       {subTab === 'channels' && (
-        <div className="space-y-3">
+        <section className="pg-card rounded-2xl divide-y divide-[var(--pg-border-subtle)] overflow-hidden">
           {channels.length === 0 ? (
-            <div className="pg-card rounded-2xl p-12 text-center space-y-3">
-              <div className="w-11 h-11 rounded-2xl bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] text-[var(--pg-accent)] flex items-center justify-center mx-auto">
-                <Bell className="w-5 h-5" />
-              </div>
-              <div className="text-sm font-semibold text-[var(--pg-text)]">
-                {t('inc.channelsEmptyTitle')}
-              </div>
-              <p className="text-xs text-[var(--pg-text-muted)] max-w-md mx-auto">
-                {t('inc.channelsEmptyDesc')}
-              </p>
-              <button
-                onClick={() => setEditingChannel(null)}
-                className="pg-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" /> {t('inc.addFirstChannel')}
-              </button>
-            </div>
+            <EmptyState
+              icon={<Bell className="w-5 h-5" />}
+              title={t('inc.channelsEmptyTitle')}
+              description={t('inc.channelsEmptyDesc')}
+              action={
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  onClick={() => setEditingChannel(null)}
+                >
+                  {t('inc.addFirstChannel')}
+                </Button>
+              }
+            />
           ) : (
-            <section className="pg-card rounded-2xl divide-y divide-[var(--pg-border-subtle)] overflow-hidden">
-              {channels.map((ch) => {
-                const fb = testFeedback[ch.id];
-                const endpoint =
-                  ch.config.url_display ||
-                  ch.config.webhook_url_display ||
-                  (ch.type === 'telegram' ? `chat_id: ${ch.config.chat_id || '-'}` : '');
-                return (
-                  <div
-                    key={ch.id}
-                    className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 space-y-2"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              !ch.enabled
-                                ? 'bg-[var(--pg-text-muted)]/40'
-                                : ch.last_status === 'failed'
-                                  ? 'bg-[var(--pg-danger-solid)]'
-                                  : 'bg-[var(--pg-ok-solid)]'
-                            }`}
-                          />
-                          <span className="text-[13.5px] font-medium text-[var(--pg-text)]">
-                            {ch.name}
+            channels.map((ch) => {
+              const fb = testFeedback[ch.id];
+              const endpoint =
+                ch.config.url_display ||
+                ch.config.webhook_url_display ||
+                (ch.type === 'telegram' ? `chat_id: ${ch.config.chat_id || '-'}` : '');
+              return (
+                <div
+                  key={ch.id}
+                  className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 space-y-2"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            !ch.enabled
+                              ? 'bg-[var(--pg-text-muted)]/40'
+                              : ch.last_status === 'failed'
+                                ? 'bg-[var(--pg-danger-solid)]'
+                                : 'bg-[var(--pg-ok-solid)]'
+                          }`}
+                        />
+                        <span className="text-[13.5px] font-medium text-[var(--pg-text)]">{ch.name}</span>
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[10.5px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap">
+                          {channelTypeLabel(ch.type)}
+                        </span>
+                        <span className="text-[11px] text-[var(--pg-text-muted)]">
+                          {t('inc.minSeverity', { sev: severityLabel(ch.min_severity) })}
+                        </span>
+                        {(ch.has_proxy || ch.use_default_proxy) && (
+                          <span className="px-2 py-0.5 rounded-full bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[10px] font-mono text-[var(--pg-info)] whitespace-nowrap">
+                            {ch.has_proxy ? ch.proxy_scheme.toUpperCase() || 'PROXY' : t('monitors.defaultProxy')}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[10px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap">
-                            {channelTypeLabel(ch.type)}
-                          </span>
-                          <span className="text-[11px] text-[var(--pg-text-muted)]">
-                            {t('inc.minSeverity', { sev: severityLabel(ch.min_severity) })}
-                          </span>
-                          {(ch.has_proxy || ch.use_default_proxy) && (
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[10px] font-mono text-[var(--pg-info)] whitespace-nowrap">
-                              {ch.has_proxy ? ch.proxy_scheme.toUpperCase() || 'PROXY' : t('monitors.defaultProxy')}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs font-mono text-[var(--pg-text-muted)] truncate pl-3.5">
-                          {endpoint}
-                        </div>
-                        {ch.last_sent_at > 0 && (
-                          <div className="text-[11px] flex flex-wrap items-center gap-2 pl-3.5 tabular-nums">
-                            <span className={ch.last_status === 'ok' ? 'text-[var(--pg-ok)]' : 'text-[var(--pg-danger)]'}>
-                              {t('inc.lastDelivery', {
-                                status: ch.last_status || '-',
-                                time: formatRelativeTime(ch.last_sent_at),
-                              })}
-                            </span>
-                            {ch.last_error && (
-                              <span className="font-mono text-[var(--pg-danger)] truncate max-w-md">
-                                {ch.last_error}
-                              </span>
-                            )}
-                          </div>
                         )}
                       </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          onClick={() => handleTestChannel(ch.id)}
-                          disabled={busyId === ch.id}
-                          className="px-2.5 py-1 rounded-md border border-[var(--pg-border-strong)] text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] flex items-center gap-1 disabled:opacity-40 transition-colors duration-150 whitespace-nowrap"
-                        >
-                          <Send className="w-3 h-3" />
-                          {busyId === ch.id ? t('inc.sending') : t('inc.sendTest')}
-                        </button>
-                        <button
-                          onClick={() => handleToggleChannel(ch)}
-                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors duration-150 whitespace-nowrap ${
-                            ch.enabled
-                              ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] border border-[var(--pg-ok-border)]'
-                              : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-                          }`}
-                        >
-                          {ch.enabled ? t('common.enabled') : t('common.disabled')}
-                        </button>
-                        <button
-                          onClick={() => setEditingChannel(ch)}
-                          className="p-1.5 rounded-md text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] transition-colors duration-150"
-                          title={t('common.edit')}
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleDeleteChannel(ch.id)}
-                          className="p-1.5 rounded-md text-[var(--pg-text-muted)] hover:text-[var(--pg-danger)] hover:bg-[var(--pg-surface-elevated)] transition-colors duration-150"
-                          title={t('common.delete')}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      <div className="text-xs font-mono text-[var(--pg-text-muted)] truncate pl-3.5">{endpoint}</div>
+                      {ch.last_sent_at > 0 && (
+                        <div className="text-[11px] flex flex-wrap items-center gap-2 pl-3.5 tabular-nums">
+                          <span className={ch.last_status === 'ok' ? 'text-[var(--pg-ok)]' : 'text-[var(--pg-danger)]'}>
+                            {t('inc.lastDelivery', {
+                              status: ch.last_status || '-',
+                              time: formatRelativeTime(ch.last_sent_at),
+                            })}
+                          </span>
+                          {ch.last_error && (
+                            <span className="font-mono text-[var(--pg-danger)] truncate max-w-md">{ch.last_error}</span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {fb && (
-                      <div
-                        className={`rounded-lg px-3 py-1.5 text-xs flex items-center gap-2 ml-3.5 border ${
-                          fb.ok
-                            ? 'bg-[var(--pg-ok-soft)] border-[var(--pg-ok-border)] text-[var(--pg-ok)]'
-                            : 'bg-[var(--pg-danger-soft)] border-[var(--pg-danger-border)] text-[var(--pg-danger)]'
-                        }`}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={busyId === ch.id}
+                        icon={<Send className="w-3 h-3" />}
+                        onClick={() => handleTestChannel(ch.id)}
                       >
-                        {fb.ok ? <Check className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                        <span className="font-mono break-all">{fb.msg}</span>
-                      </div>
-                    )}
+                        {t('inc.sendTest')}
+                      </Button>
+                      <Switch
+                        checked={ch.enabled}
+                        onChange={() => handleToggleChannel(ch)}
+                        label={ch.name}
+                      />
+                      <IconButton
+                        label={t('common.edit')}
+                        variant="ghost"
+                        size="sm"
+                        icon={<Edit3 className="w-3.5 h-3.5" />}
+                        onClick={() => setEditingChannel(ch)}
+                      />
+                      <IconButton
+                        label={t('common.delete')}
+                        variant="ghost"
+                        size="sm"
+                        dangerHover
+                        icon={<Trash2 className="w-3.5 h-3.5" />}
+                        onClick={() => setPendingConfirm({ kind: 'channel', id: ch.id, name: ch.name })}
+                      />
+                    </div>
                   </div>
-                );
-              })}
-            </section>
+
+                  {fb && (
+                    <div
+                      className={`rounded-[6px] px-3 py-1.5 text-xs flex items-center gap-2 ml-3.5 border ${
+                        fb.ok
+                          ? 'bg-[var(--pg-ok-soft)] border-[var(--pg-ok-border)] text-[var(--pg-ok)]'
+                          : 'bg-[var(--pg-danger-soft)] border-[var(--pg-danger-border)] text-[var(--pg-danger)]'
+                      }`}
+                    >
+                      {fb.ok ? <Check className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                      <span className="font-mono break-all">{fb.msg}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
-        </div>
+        </section>
       )}
 
-      {/* TAB 4: SILENCES */}
+      {/* TAB 4: SILENCES (Modal creation, unified EmptyState, clean early-end action) */}
       {subTab === 'silences' && (
-        <div className="space-y-4">
-          <form
-            onSubmit={handleCreateGlobalSilence}
-            className="pg-card rounded-2xl p-4 flex flex-col sm:flex-row items-stretch sm:items-end gap-3"
-          >
-            <div className="flex-1">
-              <label className="block text-[11px] font-medium text-[var(--pg-text-muted)] mb-1.5">
+        <section className="pg-card rounded-2xl divide-y divide-[var(--pg-border-subtle)] overflow-hidden">
+          {silences.length === 0 ? (
+            <EmptyState
+              icon={<BellOff className="w-5 h-5" />}
+              title={t('inc.silencesEmptyTitle')}
+              description={t('inc.silencesEmptyDesc')}
+              action={
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  onClick={() => setShowCreateSilence(true)}
+                >
+                  {t('inc.addFirstSilence')}
+                </Button>
+              }
+            />
+          ) : (
+            silences.map((sil) => {
+              const active = sil.starts_at <= nowUnix && sil.ends_at > nowUnix;
+              return (
+                <div
+                  key={sil.id}
+                  className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          active ? 'bg-[var(--pg-warn-solid)]' : 'bg-[var(--pg-text-muted)]/40'
+                        }`}
+                      />
+                      <span
+                        className={`text-[13.5px] font-medium ${
+                          active ? 'text-[var(--pg-text)]' : 'text-[var(--pg-text-secondary)]'
+                        }`}
+                      >
+                        {sil.name}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono tabular-nums whitespace-nowrap ${
+                          active
+                            ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border border-[var(--pg-warn-border)]'
+                            : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)]'
+                        }`}
+                      >
+                        {active
+                          ? t('inc.silenceActiveLeft', { left: formatDurationSec(sil.ends_at - nowUnix) })
+                          : statusLabel('expired')}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[10.5px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap">
+                        {sil.entity_type
+                          ? `${entityTypeLabel(sil.entity_type)}${sil.entity_id ? `:${sil.entity_id}` : ''}`
+                          : t('inc.silenceGlobal')}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[var(--pg-text-muted)] tabular-nums pl-3.5">
+                      {t('inc.silenceUntil', {
+                        time: formatClock(sil.ends_at, true),
+                        actor: sil.created_by || 'admin',
+                      })}
+                      {sil.comment ? ` · ${sil.comment}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {active ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setPendingConfirm({ kind: 'silence', id: sil.id, name: sil.name })}
+                      >
+                        {t('inc.endEarly')}
+                      </Button>
+                    ) : (
+                      <IconButton
+                        label={t('common.delete')}
+                        variant="ghost"
+                        size="sm"
+                        dangerHover
+                        icon={<Trash2 className="w-3.5 h-3.5" />}
+                        onClick={() => setPendingConfirm({ kind: 'silence', id: sil.id, name: sil.name })}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </section>
+      )}
+
+      {/* Create Silence Modal */}
+      {showCreateSilence && (
+        <Modal
+          title={t('inc.newGlobalSilence')}
+          subtitle={t('inc.silencesEmptyDesc')}
+          onClose={() => setShowCreateSilence(false)}
+          maxWidthClass="max-w-md"
+          footerRight={
+            <>
+              <Button variant="ghost" size="md" onClick={() => setShowCreateSilence(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="submit"
+                form="pg-create-silence-form"
+                variant="primary"
+                size="md"
+                loading={creatingSil}
+              >
+                {t('inc.createSilence')}
+              </Button>
+            </>
+          }
+        >
+          <form id="pg-create-silence-form" onSubmit={handleCreateGlobalSilence} className="p-5 space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
                 {t('inc.newGlobalSilence')}
               </label>
               <input
                 type="text"
+                autoFocus
                 placeholder={t('inc.silencePlaceholder')}
                 value={newSilName}
                 onChange={(e) => setNewSilName(e.target.value)}
-                className="pg-input w-full rounded-lg px-3 py-1.5 text-xs"
+                className="pg-input w-full h-9 rounded-[6px] px-3 text-xs"
               />
             </div>
-            <div className="w-full sm:w-36">
-              <label className="block text-[11px] font-medium text-[var(--pg-text-muted)] mb-1.5">
+            <div>
+              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
                 {t('inc.duration')}
               </label>
               <select
                 value={newSilDuration}
                 onChange={(e) => setNewSilDuration(Number(e.target.value))}
-                className="pg-input w-full rounded-lg px-3 py-1.5 text-xs"
+                className="pg-input w-full h-9 rounded-[6px] px-3 text-xs"
               >
                 <option value={60}>{t('inc.dur1h')}</option>
                 <option value={240}>{t('inc.dur4h')}</option>
@@ -928,8 +1046,8 @@ export function IncidentsPage({
                 <option value={4320}>{t('inc.dur3d')}</option>
               </select>
             </div>
-            <div className="flex-1">
-              <label className="block text-[11px] font-medium text-[var(--pg-text-muted)] mb-1.5">
+            <div>
+              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
                 {t('inc.commentOptional')}
               </label>
               <input
@@ -937,84 +1055,11 @@ export function IncidentsPage({
                 placeholder={t('inc.reasonPlaceholder')}
                 value={newSilComment}
                 onChange={(e) => setNewSilComment(e.target.value)}
-                className="pg-input w-full rounded-lg px-3 py-1.5 text-xs"
+                className="pg-input w-full h-9 rounded-[6px] px-3 text-xs"
               />
             </div>
-            <button
-              type="submit"
-              disabled={creatingSil}
-              className="px-3.5 py-1.5 rounded-lg bg-[var(--pg-warn-solid)] text-[var(--pg-warn-fg)] text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors duration-150 whitespace-nowrap"
-            >
-              <BellOff className="w-3.5 h-3.5" />
-              {creatingSil ? t('common.creating') : t('inc.createSilence')}
-            </button>
           </form>
-
-          <section className="pg-card rounded-2xl divide-y divide-[var(--pg-border-subtle)] overflow-hidden">
-            {silences.length === 0 ? (
-              <div className="p-10 text-center text-xs text-[var(--pg-text-muted)]">
-                {t('inc.silencesEmpty')}
-              </div>
-            ) : (
-              silences.map((sil) => {
-                const active = sil.starts_at <= nowUnix && sil.ends_at > nowUnix;
-                return (
-                  <div
-                    key={sil.id}
-                    className="px-5 py-3.5 hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                            active ? 'bg-[var(--pg-warn-solid)]' : 'bg-[var(--pg-text-muted)]/40'
-                          }`}
-                        />
-                        <span
-                          className={`text-[13.5px] font-medium ${
-                            active ? 'text-[var(--pg-text)]' : 'text-[var(--pg-text-secondary)]'
-                          }`}
-                        >
-                          {sil.name}
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums whitespace-nowrap ${
-                            active
-                              ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border border-[var(--pg-warn-border)]'
-                              : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)]'
-                          }`}
-                        >
-                          {active
-                            ? t('inc.silenceActiveLeft', { left: formatDurationSec(sil.ends_at - nowUnix) })
-                            : statusLabel('expired')}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[10px] font-mono text-[var(--pg-text-secondary)] whitespace-nowrap">
-                          {sil.entity_type
-                            ? `${entityTypeLabel(sil.entity_type)}${sil.entity_id ? `:${sil.entity_id}` : ''}`
-                            : t('inc.silenceGlobal')}
-                        </span>
-                      </div>
-                      <div className="text-xs text-[var(--pg-text-muted)] tabular-nums pl-3.5">
-                        {t('inc.silenceUntil', {
-                          time: formatClock(sil.ends_at, true),
-                          actor: sil.created_by || 'admin',
-                        })}
-                        {sil.comment ? ` · ${sil.comment}` : ''}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => handleDeleteSilence(sil.id)}
-                      className="p-1.5 rounded-md text-[var(--pg-text-muted)] hover:text-[var(--pg-danger)] hover:bg-[var(--pg-surface-elevated)] transition-colors duration-150"
-                      title={t('common.delete')}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </section>
-        </div>
+        </Modal>
       )}
 
       {editingRule !== undefined && (
@@ -1033,6 +1078,22 @@ export function IncidentsPage({
           defaultProxyDisplay={defaultProxyDisplay}
           onClose={() => setEditingChannel(undefined)}
           onSaved={loadChannels}
+        />
+      )}
+
+      {pendingConfirm && (
+        <ConfirmDialog
+          title={t('common.deleteConfirmTitle', { name: pendingConfirm.name })}
+          description={
+            pendingConfirm.kind === 'rule'
+              ? t('inc.deleteRuleConfirm', { name: pendingConfirm.name })
+              : pendingConfirm.kind === 'channel'
+                ? t('inc.deleteChannelConfirm', { name: pendingConfirm.name })
+                : t('inc.deleteSilenceConfirm', { name: pendingConfirm.name })
+          }
+          loading={confirmBusy}
+          onConfirm={executeConfirm}
+          onCancel={() => setPendingConfirm(null)}
         />
       )}
     </div>

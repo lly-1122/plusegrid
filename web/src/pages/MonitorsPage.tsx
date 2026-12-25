@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BellOff,
   CheckCircle2,
+  ExternalLink,
   Globe,
   Lock,
   Network,
@@ -9,12 +11,21 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { HeartbeatBar } from '../components/HeartbeatBar';
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  MoreMenu,
+  PageHeader,
+  SearchInput,
+  Segmented,
+  Toolbar,
+} from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type {
@@ -34,6 +45,7 @@ interface MonitorsPageProps {
   onSelectIncident: (id: string) => void;
   onAddMonitor: () => void;
   onRefresh: () => void;
+  onAlertsChanged: () => void;
 }
 
 export function MonitorsPage({
@@ -45,6 +57,7 @@ export function MonitorsPage({
   onSelectIncident,
   onAddMonitor,
   onRefresh,
+  onAlertsChanged,
 }: MonitorsPageProps) {
   const { locale, t, formatRelativeTime, statusLabel } = useI18n();
   const [search, setSearch] = useState('');
@@ -135,8 +148,7 @@ export function MonitorsPage({
     }
   };
 
-  const handleTogglePause = async (e: React.MouseEvent, m: MonitorListItem) => {
-    e.stopPropagation();
+  const handleTogglePause = async (m: MonitorListItem) => {
     setBusyId(m.id);
     try {
       await api.updateMonitor(m.id, { enabled: !m.enabled });
@@ -144,6 +156,17 @@ export function MonitorsPage({
     } finally {
       setBusyId(null);
     }
+  };
+
+  const quickMute = async (m: MonitorListItem, minutes: number) => {
+    await api.createSilence({
+      name: t('mute.namePrefix', { name: m.name }),
+      entity_type: 'probe',
+      entity_id: m.id,
+      duration_minutes: minutes,
+      comment: `${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}`,
+    });
+    onAlertsChanged();
   };
 
   const statusMeta = (st: MonitorStatus) => {
@@ -228,6 +251,19 @@ export function MonitorsPage({
 
   return (
     <div className="max-w-[1380px] mx-auto space-y-5">
+      <PageHeader
+        compact
+        title={t('nav.monitors')}
+        subtitle={t('page.sub.monitors')}
+        actions={
+          monitors.length > 0 ? (
+            <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={onAddMonitor}>
+              {t('layout.addMonitor')}
+            </Button>
+          ) : undefined
+        }
+      />
+
       {/* Unified Operational Posture Summary Ribbon */}
       <section className="pg-card pg-hero rounded-2xl overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--pg-border-subtle)]">
@@ -257,11 +293,11 @@ export function MonitorsPage({
           </div>
 
           <div className="lg:col-span-7 grid grid-cols-3 divide-x divide-[var(--pg-border-subtle)]">
-            <div className="px-5 py-4">
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
+            <div className="px-3.5 sm:px-5 py-3.5 sm:py-4 min-w-0">
+              <div className="text-[11px] font-medium text-[var(--pg-text-muted)] truncate">
                 {t('monitors.uptime24h')}
               </div>
-              <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+              <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)] mt-1">
                 {summary.total > 0 ? `${summary.uptime_24h.toFixed(2)}%` : '—'}
               </div>
               <div className="mt-2 h-1 rounded-full bg-[var(--pg-surface-elevated)] overflow-hidden">
@@ -278,11 +314,11 @@ export function MonitorsPage({
               </div>
             </div>
 
-            <div className="px-5 py-4">
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
+            <div className="px-3.5 sm:px-5 py-3.5 sm:py-4 min-w-0">
+              <div className="text-[11px] font-medium text-[var(--pg-text-muted)] truncate">
                 {t('monitors.avgLatency')}
               </div>
-              <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+              <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)] mt-1">
                 {summary.avg_latency_ms > 0 ? `${Math.round(summary.avg_latency_ms)} ms` : '—'}
               </div>
               <div className="text-[11px] text-[var(--pg-text-muted)] mt-1 truncate">
@@ -290,12 +326,12 @@ export function MonitorsPage({
               </div>
             </div>
 
-            <div className="px-5 py-4">
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
+            <div className="px-3.5 sm:px-5 py-3.5 sm:py-4 min-w-0">
+              <div className="text-[11px] font-medium text-[var(--pg-text-muted)] truncate">
                 {t('monitors.sslAlerts')}
               </div>
               <div
-                className={`text-[30px] font-semibold tracking-tight tabular-nums mt-1 leading-tight ${
+                className={`pg-kpi-num font-semibold tracking-tight mt-1 ${
                   summary.expiring_certs > 0 ? 'text-[var(--pg-warn)]' : 'text-[var(--pg-text)]'
                 }`}
               >
@@ -309,90 +345,76 @@ export function MonitorsPage({
         </div>
       </section>
 
-      {/* Unified Filter Toolbar + Monitor List Container */}
+      {/* Unified Filter Toolbar + Monitor List Container (single 32px height, no duplicate "全部") */}
       <section className="pg-card rounded-2xl overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
-            <div className="relative flex-1 max-w-xs">
-              <Search className="w-3.5 h-3.5 text-[var(--pg-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
+        <Toolbar
+          left={
+            <>
+              <SearchInput
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={setSearch}
                 placeholder={t('monitors.searchPlaceholder')}
-                className="pg-input w-full rounded-lg pl-8 pr-3 py-1.5 text-xs"
+                className="w-full sm:w-64"
               />
-            </div>
-
-            <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5 text-xs">
-              {(['all', 'http', 'tcp', 'tls'] as const).map((typ) => (
-                <button
-                  key={typ}
-                  onClick={() => setTypeFilter(typ)}
-                  className={`px-2.5 py-1 rounded-md transition-colors duration-150 whitespace-nowrap ${
-                    typeFilter === typ
-                      ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-                      : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-                  }`}
-                >
-                  {typ === 'all' ? t('common.all') : typ.toUpperCase()}
-                </button>
-              ))}
-            </div>
-
-            <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5 text-xs overflow-x-auto">
-              {(['all', 'up', 'degraded', 'down', 'paused'] as const).map((s) => (
-                <button
-                  key={s}
-                  onClick={() => setStatusFilter(s)}
-                  className={`px-2.5 py-1 rounded-md transition-colors duration-150 whitespace-nowrap ${
-                    statusFilter === s
-                      ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-                      : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-                  }`}
-                >
-                  {s === 'all' ? t('common.all') : statusLabel(s)}
-                </button>
-              ))}
-            </div>
-
-            {groups.length > 0 && (
+              <Segmented
+                size="md"
+                value={statusFilter}
+                onChange={setStatusFilter}
+                options={(['all', 'up', 'degraded', 'down', 'paused'] as const).map((s) => ({
+                  value: s,
+                  label: s === 'all' ? t('common.all') : statusLabel(s),
+                }))}
+              />
+            </>
+          }
+          right={
+            <>
               <select
-                value={groupFilter}
-                onChange={(e) => setGroupFilter(e.target.value)}
-                className="pg-input rounded-lg px-2.5 py-1.5 text-xs"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value as 'all' | MonitorType)}
+                aria-label={t('monitors.allProtocols')}
+                className="pg-input h-8 rounded-[6px] px-2.5 text-xs"
               >
-                <option value="all">{t('monitors.allGroups')}</option>
-                {groups.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
+                <option value="all">{t('monitors.allProtocols')}</option>
+                <option value="http">HTTP</option>
+                <option value="tcp">TCP</option>
+                <option value="tls">TLS</option>
               </select>
-            )}
-          </div>
-        </div>
+
+              {groups.length > 0 && (
+                <select
+                  value={groupFilter}
+                  onChange={(e) => setGroupFilter(e.target.value)}
+                  aria-label={t('monitors.allGroups')}
+                  className="pg-input h-8 rounded-[6px] px-2.5 text-xs"
+                >
+                  <option value="all">{t('monitors.allGroups')}</option>
+                  {groups.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
+          }
+        />
 
         {loading ? (
           <div className="p-12 text-center text-xs text-[var(--pg-text-muted)]">
             {t('monitors.loading')}
           </div>
         ) : monitors.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
-            <div className="w-11 h-11 rounded-2xl bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] text-[var(--pg-accent)] flex items-center justify-center mx-auto">
-              <Globe className="w-5 h-5" />
-            </div>
-            <div className="text-sm font-semibold text-[var(--pg-text)]">{t('monitors.emptyTitle')}</div>
-            <p className="text-xs text-[var(--pg-text-muted)] max-w-md mx-auto">
-              {t('monitors.emptyDesc')}
-            </p>
-            <button
-              onClick={onAddMonitor}
-              className="pg-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" /> {t('monitors.addFirst')}
-            </button>
-          </div>
+          <EmptyState
+            icon={<Globe className="w-5 h-5" />}
+            title={t('monitors.emptyTitle')}
+            description={t('monitors.emptyDesc')}
+            action={
+              <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={onAddMonitor}>
+                {t('monitors.addFirst')}
+              </Button>
+            }
+          />
         ) : filtered.length === 0 ? (
           <div className="p-10 text-center text-xs text-[var(--pg-text-muted)]">
             {t('monitors.noMatch')}
@@ -501,26 +523,56 @@ export function MonitorsPage({
                     </div>
 
                     <div className="flex items-center gap-1 pl-2 border-l border-[var(--pg-border-subtle)]">
-                      <button
+                      <IconButton
+                        label={t('monitors.checkNow')}
+                        variant="ghost"
+                        size="sm"
+                        disabled={isBusy}
+                        icon={<RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />}
                         onClick={(e) => handleQuickCheck(e, m.id)}
-                        disabled={isBusy}
-                        title={t('monitors.checkNow')}
-                        className="p-1.5 rounded-lg text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] disabled:opacity-40 transition-colors duration-150"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-                      </button>
-                      <button
-                        onClick={(e) => handleTogglePause(e, m)}
-                        disabled={isBusy}
-                        title={m.enabled ? t('monitors.pause') : t('monitors.resume')}
-                        className="p-1.5 rounded-lg text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-elevated)] disabled:opacity-40 transition-colors duration-150"
-                      >
-                        {m.enabled ? (
-                          <Pause className="w-3.5 h-3.5" />
-                        ) : (
-                          <Play className="w-3.5 h-3.5 text-[var(--pg-ok)]" />
-                        )}
-                      </button>
+                      />
+                      <MoreMenu
+                        size="sm"
+                        variant="ghost"
+                        stopPropagation
+                        items={[
+                          {
+                            id: 'open',
+                            label: t('hosts.openDetail'),
+                            icon: <ExternalLink className="w-3.5 h-3.5" />,
+                            onClick: () => onSelectMonitor(m.id),
+                          },
+                          {
+                            id: 'pause',
+                            label: m.enabled ? t('monitors.pause') : t('monitors.resume'),
+                            icon: m.enabled ? (
+                              <Pause className="w-3.5 h-3.5" />
+                            ) : (
+                              <Play className="w-3.5 h-3.5 text-[var(--pg-ok)]" />
+                            ),
+                            onClick: () => handleTogglePause(m),
+                          },
+                          {
+                            id: 'mute-1h',
+                            label: t('hosts.quickMute1h'),
+                            icon: <BellOff className="w-3.5 h-3.5" />,
+                            dividerBefore: true,
+                            onClick: () => quickMute(m, 60),
+                          },
+                          {
+                            id: 'mute-4h',
+                            label: t('hosts.quickMute4h'),
+                            icon: <BellOff className="w-3.5 h-3.5" />,
+                            onClick: () => quickMute(m, 240),
+                          },
+                          {
+                            id: 'mute-24h',
+                            label: t('hosts.quickMute24h'),
+                            icon: <BellOff className="w-3.5 h-3.5" />,
+                            onClick: () => quickMute(m, 1440),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
                 </div>

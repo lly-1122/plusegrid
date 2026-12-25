@@ -2,7 +2,7 @@
 
 Lightweight, single-binary Go infrastructure & observability platform for Linux, Windows, Docker hosts, network gateways/APs, and Uptime/TLS probes.
 
-## Key Features (`v1.1.0`)
+## Key Features (`v1.1.1`)
 
 - **Single-Binary Server (`pulsegrid-server`)**: Embeds the React 19 + Tailwind CSS v4 frontend via `go:embed`, backed by pure-Go SQLite WAL (`modernc.org/sqlite`, zero CGO) and real-time Server-Sent Events (SSE).
 - **Unified Overview & Request-Path Topology**:
@@ -28,6 +28,7 @@ Lightweight, single-binary Go infrastructure & observability platform for Linux,
   - Pure-HTTP notification channels (**Webhook / Telegram / DingTalk / WeCom / Feishu**) with proxy reuse, credential masking, and bilingual Chinese/English alert templates.
   - Operations & traffic audit report generator with live preview and **HTML (print-to-PDF) / Markdown / CSV** export.
 - **Console Experience & Security**:
+  - Refreshed paper-ink console design system with command palette, responsive menus/modals, health gauges, trend charts, and shared UI primitives.
   - Harbor Blue Dark & Light dual themes, full **简体中文 / English** i18n, split-panel topology login page, and Cloudflare-style collapsible sidebar (`Ctrl+B` / `⌘B`).
   - `scrypt` password hashing, progressive login lockout, revocable `HttpOnly` session cookies, SHA-256 hashed host tokens, and IP/Token rate limiting.
 

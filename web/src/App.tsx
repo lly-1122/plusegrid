@@ -1,20 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
-import { AddHostModal } from './components/AddHostModal';
-import { ExportReportModal } from './components/ExportReportModal';
-import { Layout, type BreadcrumbItem, type NavTab, type PrimaryAction } from './components/Layout';
-import { MonitorFormModal } from './components/MonitorFormModal';
+import { Layout, type BreadcrumbItem, type NavTab } from './components/Layout';
 import { useI18n } from './i18n';
-import { HostDetailPage } from './pages/HostDetailPage';
-import { HostsPage } from './pages/HostsPage';
-import { IncidentDetailPage } from './pages/IncidentDetailPage';
-import { IncidentsPage } from './pages/IncidentsPage';
-import { LoginPage } from './pages/LoginPage';
-import { MonitorDetailPage } from './pages/MonitorDetailPage';
-import { MonitorsPage } from './pages/MonitorsPage';
-import { NetworkPage } from './pages/NetworkPage';
-import { OverviewPage } from './pages/OverviewPage';
-import { RoadmapPage } from './pages/RoadmapPage';
+import { LoginPage, type MotionMode } from './pages/LoginPage';
 import type {
   AuthMeResponse,
   FleetSummary,
@@ -25,6 +13,46 @@ import type {
   MonitorsSummary,
   Silence,
 } from './types/monitor';
+
+const OverviewPage = lazy(() =>
+  import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage })),
+);
+const HostsPage = lazy(() =>
+  import('./pages/HostsPage').then((m) => ({ default: m.HostsPage })),
+);
+const HostDetailPage = lazy(() =>
+  import('./pages/HostDetailPage').then((m) => ({ default: m.HostDetailPage })),
+);
+const NetworkPage = lazy(() =>
+  import('./pages/NetworkPage').then((m) => ({ default: m.NetworkPage })),
+);
+const MonitorsPage = lazy(() =>
+  import('./pages/MonitorsPage').then((m) => ({ default: m.MonitorsPage })),
+);
+const MonitorDetailPage = lazy(() =>
+  import('./pages/MonitorDetailPage').then((m) => ({ default: m.MonitorDetailPage })),
+);
+const IncidentsPage = lazy(() =>
+  import('./pages/IncidentsPage').then((m) => ({ default: m.IncidentsPage })),
+);
+const IncidentDetailPage = lazy(() =>
+  import('./pages/IncidentDetailPage').then((m) => ({ default: m.IncidentDetailPage })),
+);
+const RoadmapPage = lazy(() =>
+  import('./pages/RoadmapPage').then((m) => ({ default: m.RoadmapPage })),
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const AddHostModal = lazy(() =>
+  import('./components/AddHostModal').then((m) => ({ default: m.AddHostModal })),
+);
+const MonitorFormModal = lazy(() =>
+  import('./components/MonitorFormModal').then((m) => ({ default: m.MonitorFormModal })),
+);
+const ExportReportModal = lazy(() =>
+  import('./components/ExportReportModal').then((m) => ({ default: m.ExportReportModal })),
+);
 
 const EMPTY_SUMMARY: FleetSummary = {
   total: 0,
@@ -125,8 +153,12 @@ function parseRouteFromPath(): {
 export function App() {
   const { t } = useI18n();
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const saved = localStorage.getItem('pg_theme');
-    return saved === 'light' ? 'light' : 'dark';
+    const saved = localStorage.getItem('pg_theme_v2');
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+  const [motionMode, setMotionMode] = useState<MotionMode>(() => {
+    const saved = localStorage.getItem('pg_motion');
+    return saved === 'login' || saved === 'off' ? saved : 'full';
   });
 
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
@@ -143,6 +175,7 @@ export function App() {
   const [showAddHost, setShowAddHost] = useState(false);
   const [addHostMode, setAddHostMode] = useState<'agent' | 'prometheus'>('agent');
   const [showExportReport, setShowExportReport] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
 
   const [monitorSummary, setMonitorSummary] = useState<MonitorsSummary>(EMPTY_MONITORS_SUMMARY);
   const [monitors, setMonitors] = useState<MonitorListItem[]>([]);
@@ -151,12 +184,13 @@ export function App() {
   const [defaultProxyDisplay, setDefaultProxyDisplay] = useState('');
   const [showAddMonitor, setShowAddMonitor] = useState(false);
 
-  // Active incidents & active silences power sidebar badge + Overview + bi-directional Host/Monitor alerts
   const [incidentSummary, setIncidentSummary] = useState<IncidentSummary>(EMPTY_INCIDENT_SUMMARY);
   const [activeIncidents, setActiveIncidents] = useState<Incident[]>([]);
   const [activeSilences, setActiveSilences] = useState<Silence[]>([]);
 
   const [sseConnected, setSseConnected] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [liveTick, setLiveTick] = useState(0);
   const [monitorLiveTick, setMonitorLiveTick] = useState(0);
   const [incidentLiveTick, setIncidentLiveTick] = useState(0);
@@ -177,8 +211,12 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem('pg_theme', theme);
+    localStorage.setItem('pg_theme_v2', theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('pg_motion', motionMode);
+  }, [motionMode]);
 
   useEffect(() => {
     const onPop = () => {
@@ -211,6 +249,7 @@ export function App() {
     try {
       const res = await api.listHosts();
       setHosts(res.hosts ?? []);
+      setLastSyncedAt(Math.floor(Date.now() / 1000));
     } catch {
       // ignore transient poll errors
     } finally {
@@ -230,6 +269,7 @@ export function App() {
       setMonitors(res.monitors ?? []);
       setDefaultProxyConfigured(Boolean(res.default_proxy_configured));
       setDefaultProxyDisplay(res.default_proxy_display || '');
+      setLastSyncedAt(Math.floor(Date.now() / 1000));
     } catch {
       // ignore transient poll errors
     } finally {
@@ -246,10 +286,20 @@ export function App() {
       setIncidentSummary(incRes.summary);
       setActiveIncidents(incRes.incidents ?? []);
       setActiveSilences(silRes.silences ?? []);
+      setLastSyncedAt(Math.floor(Date.now() / 1000));
     } catch {
       // ignore transient poll errors
     }
   }, []);
+
+  const handleForceSync = useCallback(async () => {
+    setSyncing(true);
+    try {
+      await Promise.all([fetchHosts(), fetchMonitors(), fetchActiveAlerts()]);
+    } finally {
+      setSyncing(false);
+    }
+  }, [fetchHosts, fetchMonitors, fetchActiveAlerts]);
 
   useEffect(() => {
     if (!auth) return;
@@ -266,7 +316,6 @@ export function App() {
     };
   }, [auth, fetchHosts, fetchMonitors, fetchActiveAlerts]);
 
-  // Real-time SSE updates (debounced to keep single-connection SQLite load minimal)
   useEffect(() => {
     if (!auth) return;
     const es = new EventSource('/api/v1/events', { withCredentials: true });
@@ -389,6 +438,7 @@ export function App() {
       setActiveIncidents([]);
       setActiveSilences([]);
       setIncidentSummary(EMPTY_INCIDENT_SUMMARY);
+      setLastSyncedAt(null);
     }
   };
 
@@ -408,6 +458,51 @@ export function App() {
     };
   }, [serverHosts, networkDevices, monitorSummary]);
 
+  const selectedHostObj = selectedHostId ? hosts.find((h) => h.id === selectedHostId) : undefined;
+  const selectedMonitorObj = selectedMonitorId ? monitors.find((m) => m.id === selectedMonitorId) : undefined;
+
+  const currentPageLabel = useMemo(() => {
+    if (activeTab === 'hosts') {
+      return selectedHostId ? selectedHostObj?.name || selectedHostId : t('nav.hosts');
+    }
+    if (activeTab === 'network') {
+      return selectedHostId ? selectedHostObj?.name || selectedHostId : t('nav.network');
+    }
+    if (activeTab === 'monitors') {
+      return selectedMonitorId ? selectedMonitorObj?.name || selectedMonitorId : t('nav.monitors');
+    }
+    if (activeTab === 'incidents') {
+      return selectedIncidentId ? `#${selectedIncidentId.slice(0, 8)}` : t('nav.incidents');
+    }
+    if (activeTab === 'logs') {
+      return t('nav.logs');
+    }
+    return t('nav.overview');
+  }, [
+    activeTab,
+    selectedHostId,
+    selectedHostObj?.name,
+    selectedMonitorId,
+    selectedMonitorObj?.name,
+    selectedIncidentId,
+    t,
+  ]);
+
+  const urgentAlertCount = useMemo(() => {
+    if (incidentSummary.active_total > 0) return incidentSummary.active_total;
+    const netOffline = networkDevices.filter((d) => d.status === 'offline').length;
+    return serverSummary.offline + netOffline + monitorSummary.down;
+  }, [incidentSummary.active_total, serverSummary.offline, networkDevices, monitorSummary.down]);
+
+  useEffect(() => {
+    if (!auth) {
+      document.title = 'PulseGrid';
+      return;
+    }
+    const prefix = urgentAlertCount > 0 ? `(${urgentAlertCount}) ` : '';
+    document.title = `${prefix}${currentPageLabel} · PulseGrid`;
+  }, [auth, urgentAlertCount, currentPageLabel]);
+
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--pg-canvas)] text-xs text-[var(--pg-text-muted)]">
@@ -421,13 +516,12 @@ export function App() {
       <LoginPage
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        motionMode={motionMode}
         onSuccess={checkSession}
       />
     );
   }
 
-  const selectedHostObj = selectedHostId ? hosts.find((h) => h.id === selectedHostId) : undefined;
-  const selectedMonitorObj = selectedMonitorId ? monitors.find((m) => m.id === selectedMonitorId) : undefined;
   const detailBackTab: NavTab =
     selectedHostObj && isNetworkDevice(selectedHostObj)
       ? 'network'
@@ -435,45 +529,6 @@ export function App() {
         ? 'network'
         : 'hosts';
 
-  // Contextual Primary Add Action (hidden on incidents / logs)
-  const primaryAction: PrimaryAction =
-    activeTab === 'overview'
-      ? {
-          type: 'menu',
-          label: t('layout.add'),
-          items: [
-            {
-              id: 'add-host',
-              label: t('layout.addHost'),
-              desc: t('layout.addHostDesc'),
-              icon: 'host',
-              onClick: () => openAddHost('agent'),
-            },
-            {
-              id: 'add-network',
-              label: t('layout.addNetwork'),
-              desc: t('layout.addNetworkDesc'),
-              icon: 'network',
-              onClick: () => openAddHost('prometheus'),
-            },
-            {
-              id: 'add-monitor',
-              label: t('layout.addMonitor'),
-              desc: t('layout.addMonitorDesc'),
-              icon: 'monitor',
-              onClick: () => setShowAddMonitor(true),
-            },
-          ],
-        }
-      : activeTab === 'hosts'
-        ? { type: 'single', label: t('layout.addHost'), onClick: () => openAddHost('agent') }
-        : activeTab === 'network'
-          ? { type: 'single', label: t('layout.addNetwork'), onClick: () => openAddHost('prometheus') }
-          : activeTab === 'monitors'
-            ? { type: 'single', label: t('layout.addMonitor'), onClick: () => setShowAddMonitor(true) }
-            : null;
-
-  // Breadcrumb trail for desktop top bar
   const breadcrumbs: BreadcrumbItem[] = (() => {
     if (activeTab === 'overview') {
       return [{ label: t('nav.overview') }];
@@ -522,20 +577,7 @@ export function App() {
     return [root, { label: t('nav.logs') }];
   })();
 
-  const pageHero =
-    selectedHostId || selectedMonitorId || selectedIncidentId
-      ? null
-      : activeTab === 'overview'
-        ? { title: t('nav.overview'), subtitle: t('page.sub.overview') }
-        : activeTab === 'hosts'
-          ? { title: t('nav.hosts'), subtitle: t('page.sub.hosts') }
-          : activeTab === 'network'
-            ? { title: t('nav.network'), subtitle: t('page.sub.network') }
-            : activeTab === 'monitors'
-              ? { title: t('nav.monitors'), subtitle: t('page.sub.monitors') }
-              : activeTab === 'incidents'
-                ? { title: t('nav.incidents'), subtitle: t('page.sub.incidents') }
-                : { title: t('nav.logs'), subtitle: t('page.sub.logs') };
+  const routeTransitionKey = `${activeTab}:${selectedHostId || ''}:${selectedMonitorId || ''}:${selectedIncidentId || ''}`;
 
   return (
     <Layout
@@ -549,138 +591,177 @@ export function App() {
       criticalIncidentsCount={incidentSummary.critical}
       theme={theme}
       onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+      motionMode={motionMode}
+      onChangeMotionMode={setMotionMode}
+      routeTransitionKey={routeTransitionKey}
       sseConnected={sseConnected}
+      lastSyncedAt={lastSyncedAt}
+      syncing={syncing}
+      onForceSync={handleForceSync}
       breadcrumbs={breadcrumbs}
       onExportReport={() => setShowExportReport(true)}
-      primaryAction={primaryAction}
+      onOpenCommandPalette={() => setShowCommandPalette(true)}
       onLogout={handleLogout}
-      hero={pageHero}
     >
-      {activeTab === 'overview' ? (
-        <OverviewPage
-          serverHosts={serverHosts}
-          networkDevices={networkDevices}
-          serverSummary={serverSummary}
-          monitors={monitors}
-          monitorSummary={monitorSummary}
-          incidentSummary={incidentSummary}
-          activeIncidents={activeIncidents}
-          networkDeviceIds={networkDeviceIds}
-          incidentLiveTick={incidentLiveTick}
-          loading={hostsLoading}
-          onSelectHost={navigateHost}
-          onSelectNetwork={navigateNetworkDevice}
-          onSelectMonitor={navigateMonitor}
-          onSelectIncident={navigateIncident}
-          onNavigateTab={navigateTab}
-          onAddMonitor={() => setShowAddMonitor(true)}
-        />
-      ) : activeTab === 'hosts' || activeTab === 'network' ? (
-        selectedHostId ? (
-          <HostDetailPage
-            hostId={selectedHostId}
-            liveTick={liveTick}
+      <Suspense
+        fallback={
+          <div className="py-16 text-center text-xs text-[var(--pg-text-muted)]">
+            {t('app.connecting')}
+          </div>
+        }
+      >
+        {activeTab === 'overview' ? (
+          <OverviewPage
+            serverHosts={serverHosts}
+            networkDevices={networkDevices}
+            serverSummary={serverSummary}
+            monitors={monitors}
+            monitorSummary={monitorSummary}
+            incidentSummary={incidentSummary}
             activeIncidents={activeIncidents}
-            activeSilences={activeSilences}
-            onBack={() => navigateTab(detailBackTab)}
-            onSelectIncident={navigateIncident}
-            onHostChanged={fetchHosts}
-            onAlertsChanged={fetchActiveAlerts}
-          />
-        ) : activeTab === 'network' ? (
-          <NetworkPage
-            devices={networkDevices}
-            activeIncidents={activeIncidents}
-            loading={hostsLoading}
-            onSelectDevice={navigateNetworkDevice}
-            onSelectIncident={navigateIncident}
-            onAddDevice={() => openAddHost('prometheus')}
-          />
-        ) : (
-          <HostsPage
-            summary={serverSummary}
-            hosts={serverHosts}
-            activeIncidents={activeIncidents}
+            networkDeviceIds={networkDeviceIds}
+            incidentLiveTick={incidentLiveTick}
             loading={hostsLoading}
             onSelectHost={navigateHost}
+            onSelectNetwork={navigateNetworkDevice}
+            onSelectMonitor={navigateMonitor}
             onSelectIncident={navigateIncident}
+            onNavigateTab={navigateTab}
             onAddHost={() => openAddHost('agent')}
+            onAddDevice={() => openAddHost('prometheus')}
+            onAddMonitor={() => setShowAddMonitor(true)}
           />
-        )
-      ) : activeTab === 'monitors' ? (
-        selectedMonitorId ? (
-          <MonitorDetailPage
-            monitorId={selectedMonitorId}
-            liveTick={monitorLiveTick}
-            activeIncidents={activeIncidents}
-            activeSilences={activeSilences}
-            onBack={() => navigateTab('monitors')}
-            onSelectIncident={navigateIncident}
-            onChanged={fetchMonitors}
-            onAlertsChanged={fetchActiveAlerts}
-          />
+        ) : activeTab === 'hosts' || activeTab === 'network' ? (
+          selectedHostId ? (
+            <HostDetailPage
+              hostId={selectedHostId}
+              liveTick={liveTick}
+              activeIncidents={activeIncidents}
+              activeSilences={activeSilences}
+              onBack={() => navigateTab(detailBackTab)}
+              onSelectIncident={navigateIncident}
+              onHostChanged={fetchHosts}
+              onAlertsChanged={fetchActiveAlerts}
+            />
+          ) : activeTab === 'network' ? (
+            <NetworkPage
+              devices={networkDevices}
+              activeIncidents={activeIncidents}
+              loading={hostsLoading}
+              onSelectDevice={navigateNetworkDevice}
+              onSelectIncident={navigateIncident}
+              onAddDevice={() => openAddHost('prometheus')}
+              onChanged={fetchHosts}
+              onAlertsChanged={fetchActiveAlerts}
+            />
+          ) : (
+            <HostsPage
+              summary={serverSummary}
+              hosts={serverHosts}
+              activeIncidents={activeIncidents}
+              loading={hostsLoading}
+              onSelectHost={navigateHost}
+              onSelectIncident={navigateIncident}
+              onAddHost={() => openAddHost('agent')}
+              onChanged={fetchHosts}
+              onAlertsChanged={fetchActiveAlerts}
+            />
+          )
+        ) : activeTab === 'monitors' ? (
+          selectedMonitorId ? (
+            <MonitorDetailPage
+              monitorId={selectedMonitorId}
+              liveTick={monitorLiveTick}
+              activeIncidents={activeIncidents}
+              activeSilences={activeSilences}
+              onBack={() => navigateTab('monitors')}
+              onSelectIncident={navigateIncident}
+              onChanged={fetchMonitors}
+              onAlertsChanged={fetchActiveAlerts}
+            />
+          ) : (
+            <MonitorsPage
+              summary={monitorSummary}
+              monitors={monitors}
+              activeIncidents={activeIncidents}
+              loading={monitorsLoading}
+              onSelectMonitor={navigateMonitor}
+              onSelectIncident={navigateIncident}
+              onAddMonitor={() => setShowAddMonitor(true)}
+              onRefresh={fetchMonitors}
+              onAlertsChanged={fetchActiveAlerts}
+            />
+          )
+        ) : activeTab === 'incidents' ? (
+          selectedIncidentId ? (
+            <IncidentDetailPage
+              incidentId={selectedIncidentId}
+              liveTick={incidentLiveTick}
+              activeSilences={activeSilences}
+              networkDeviceIds={networkDeviceIds}
+              onBack={() => navigateTab('incidents')}
+              onSelectHost={navigateHost}
+              onSelectMonitor={navigateMonitor}
+              onChanged={fetchActiveAlerts}
+            />
+          ) : (
+            <IncidentsPage
+              liveTick={incidentLiveTick}
+              networkDeviceIds={networkDeviceIds}
+              onSelectIncident={navigateIncident}
+              onSelectHost={navigateHost}
+              onSelectMonitor={navigateMonitor}
+              onChanged={fetchActiveAlerts}
+            />
+          )
         ) : (
-          <MonitorsPage
-            summary={monitorSummary}
+          <RoadmapPage tab={activeTab} />
+        )}
+      </Suspense>
+
+      <Suspense fallback={null}>
+        {showCommandPalette && (
+          <CommandPalette
+            open={showCommandPalette}
+            onClose={() => setShowCommandPalette(false)}
+            serverHosts={serverHosts}
+            networkDevices={networkDevices}
             monitors={monitors}
             activeIncidents={activeIncidents}
-            loading={monitorsLoading}
+            networkDeviceIds={networkDeviceIds}
+            onSelectTab={navigateTab}
+            onSelectHost={navigateHost}
+            onSelectNetwork={navigateNetworkDevice}
             onSelectMonitor={navigateMonitor}
             onSelectIncident={navigateIncident}
-            onAddMonitor={() => setShowAddMonitor(true)}
-            onRefresh={fetchMonitors}
           />
-        )
-      ) : activeTab === 'incidents' ? (
-        selectedIncidentId ? (
-          <IncidentDetailPage
-            incidentId={selectedIncidentId}
-            liveTick={incidentLiveTick}
-            activeSilences={activeSilences}
-            networkDeviceIds={networkDeviceIds}
-            onBack={() => navigateTab('incidents')}
-            onSelectHost={navigateHost}
-            onSelectMonitor={navigateMonitor}
-            onChanged={fetchActiveAlerts}
+        )}
+
+        {showAddHost && (
+          <AddHostModal
+            defaultMode={addHostMode}
+            onClose={() => setShowAddHost(false)}
+            onCreated={fetchHosts}
           />
-        ) : (
-          <IncidentsPage
-            liveTick={incidentLiveTick}
-            networkDeviceIds={networkDeviceIds}
-            onSelectIncident={navigateIncident}
-            onSelectHost={navigateHost}
-            onSelectMonitor={navigateMonitor}
-            onChanged={fetchActiveAlerts}
+        )}
+
+        {showAddMonitor && (
+          <MonitorFormModal
+            defaultProxyConfigured={defaultProxyConfigured}
+            defaultProxyDisplay={defaultProxyDisplay}
+            onClose={() => setShowAddMonitor(false)}
+            onSaved={fetchMonitors}
           />
-        )
-      ) : (
-        <RoadmapPage tab={activeTab} />
-      )}
+        )}
 
-      {showAddHost && (
-        <AddHostModal
-          defaultMode={addHostMode}
-          onClose={() => setShowAddHost(false)}
-          onCreated={fetchHosts}
-        />
-      )}
-
-      {showAddMonitor && (
-        <MonitorFormModal
-          defaultProxyConfigured={defaultProxyConfigured}
-          defaultProxyDisplay={defaultProxyDisplay}
-          onClose={() => setShowAddMonitor(false)}
-          onSaved={fetchMonitors}
-        />
-      )}
-
-      {showExportReport && (
-        <ExportReportModal
-          hosts={hosts}
-          defaultScope="all"
-          onClose={() => setShowExportReport(false)}
-        />
-      )}
+        {showExportReport && (
+          <ExportReportModal
+            hosts={hosts}
+            defaultScope="all"
+            onClose={() => setShowExportReport(false)}
+          />
+        )}
+      </Suspense>
     </Layout>
   );
 }

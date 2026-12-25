@@ -4,16 +4,29 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  BellOff,
   CheckCircle2,
+  ExternalLink,
   LayoutGrid,
   List,
   Plus,
   Router,
-  Search,
+  Settings,
   ShieldAlert,
 } from 'lucide-react';
-import { formatBytes, formatBytesRate } from '../api/client';
+import { api, formatBytes, formatBytesRate } from '../api/client';
+import { HostSettingsModal } from '../components/HostSettingsModal';
 import { MetricBar } from '../components/MetricBar';
+import {
+  Button,
+  EmptyState,
+  MoreMenu,
+  PageHeader,
+  SearchInput,
+  Segmented,
+  Toolbar,
+  useViewportTier,
+} from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type { HostOverview, Incident } from '../types/monitor';
@@ -25,6 +38,8 @@ interface NetworkPageProps {
   onSelectDevice: (id: string) => void;
   onSelectIncident: (id: string) => void;
   onAddDevice: () => void;
+  onChanged: () => void;
+  onAlertsChanged: () => void;
 }
 
 type SortKey = 'role' | 'name' | 'cpu' | 'mem' | 'net';
@@ -57,15 +72,73 @@ export function NetworkPage({
   onSelectDevice,
   onSelectIncident,
   onAddDevice,
+  onChanged,
+  onAlertsChanged,
 }: NetworkPageProps) {
   const { locale, t, formatRelativeTime } = useI18n();
+  const { isMobile } = useViewportTier();
   const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
     return (localStorage.getItem('pg_network_view') as 'table' | 'cards') || 'table';
   });
+  const effectiveView = isMobile ? 'cards' : viewMode;
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'warning' | 'offline'>('all');
   const [sortKey, setSortKey] = useState<SortKey>('role');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [settingsDevice, setSettingsDevice] = useState<HostOverview | null>(null);
+
+  const quickMute = async (h: HostOverview, minutes: number) => {
+    await api.createSilence({
+      name: t('mute.namePrefix', { name: h.name }),
+      entity_type: 'host',
+      entity_id: h.id,
+      duration_minutes: minutes,
+      comment: `${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}`,
+    });
+    onAlertsChanged();
+  };
+
+  const renderRowMoreMenu = (h: HostOverview) => (
+    <MoreMenu
+      size="sm"
+      variant="ghost"
+      stopPropagation
+      items={[
+        {
+          id: 'open',
+          label: t('hosts.openDetail'),
+          icon: <ExternalLink className="w-3.5 h-3.5" />,
+          onClick: () => onSelectDevice(h.id),
+        },
+        {
+          id: 'mute-1h',
+          label: t('hosts.quickMute1h'),
+          icon: <BellOff className="w-3.5 h-3.5" />,
+          dividerBefore: true,
+          onClick: () => quickMute(h, 60),
+        },
+        {
+          id: 'mute-4h',
+          label: t('hosts.quickMute4h'),
+          icon: <BellOff className="w-3.5 h-3.5" />,
+          onClick: () => quickMute(h, 240),
+        },
+        {
+          id: 'mute-24h',
+          label: t('hosts.quickMute24h'),
+          icon: <BellOff className="w-3.5 h-3.5" />,
+          onClick: () => quickMute(h, 1440),
+        },
+        {
+          id: 'settings',
+          label: t('hostDetail.deviceSettings'),
+          icon: <Settings className="w-3.5 h-3.5" />,
+          dividerBefore: true,
+          onClick: () => setSettingsDevice(h),
+        },
+      ]}
+    />
+  );
 
   const incidentsByHost = useMemo(() => {
     const map = new Map<string, Incident[]>();
@@ -256,70 +329,75 @@ export function NetworkPage({
   };
 
   const toolbar = (
-    <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
-        <div className="relative flex-1 max-w-xs">
-          <Search className="w-3.5 h-3.5 text-[var(--pg-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
+    <Toolbar
+      left={
+        <>
+          <SearchInput
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={setSearch}
             placeholder={t('network.searchPlaceholder')}
-            className="pg-input w-full rounded-lg pl-8 pr-3 py-1.5 text-xs"
+            className="w-full sm:w-64"
           />
-        </div>
-
-        <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5 text-xs overflow-x-auto">
-          {(
-            [
-              ['all', `${t('hosts.filterAll')} (${stats.total})`],
-              ['online', `${t('hosts.filterOnline')} (${stats.online})`],
-              ['warning', `${t('hosts.filterWarning')} (${stats.warning})`],
-              ['offline', `${t('hosts.filterOffline')} (${stats.offline + stats.pending})`],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              onClick={() => setStatusFilter(k)}
-              className={`px-2.5 py-1 rounded-md transition-colors duration-150 tabular-nums whitespace-nowrap ${
-                statusFilter === k
-                  ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-                  : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)] font-normal'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--pg-canvas)]/75 p-0.5">
-        <button
-          onClick={() => switchView('table')}
-          className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap ${
-            viewMode === 'table'
-              ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-              : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-          }`}
-        >
-          <List className="w-3.5 h-3.5" /> {t('hosts.viewTable')}
-        </button>
-        <button
-          onClick={() => switchView('cards')}
-          className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap ${
-            viewMode === 'cards'
-              ? 'bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-              : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)]'
-          }`}
-        >
-          <LayoutGrid className="w-3.5 h-3.5" /> {t('hosts.viewCards')}
-        </button>
-      </div>
-    </div>
+          <Segmented
+            size="md"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: `${t('hosts.filterAll')} (${stats.total})` },
+              { value: 'online', label: `${t('hosts.filterOnline')} (${stats.online})` },
+              { value: 'warning', label: `${t('hosts.filterWarning')} (${stats.warning})` },
+              { value: 'offline', label: `${t('hosts.filterOffline')} (${stats.offline + stats.pending})` },
+            ]}
+          />
+        </>
+      }
+      right={
+        !isMobile ? (
+          <Segmented
+            size="md"
+            value={viewMode}
+            onChange={switchView}
+            options={[
+              {
+                value: 'table',
+                label: (
+                  <>
+                    <List className="w-3.5 h-3.5" />
+                    {t('hosts.viewTable')}
+                  </>
+                ),
+              },
+              {
+                value: 'cards',
+                label: (
+                  <>
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    {t('hosts.viewCards')}
+                  </>
+                ),
+              },
+            ]}
+          />
+        ) : undefined
+      }
+    />
   );
 
   return (
     <div className="max-w-[1380px] mx-auto space-y-5">
+      <PageHeader
+        compact
+        title={t('nav.network')}
+        subtitle={t('page.sub.network')}
+        actions={
+          devices.length > 0 ? (
+            <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={onAddDevice}>
+              {t('layout.addNetwork')}
+            </Button>
+          ) : undefined
+        }
+      />
+
       {/* Unified Network Operational Posture Summary Ribbon */}
       <section className="pg-card pg-hero rounded-2xl overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--pg-border-subtle)]">
@@ -371,13 +449,13 @@ export function NetworkPage({
               )}
             </div>
 
-            <div className="px-5 py-4">
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
+              <div className="text-[11px] font-medium text-[var(--pg-text-muted)] truncate">
                 {t('network.conntrackTitle')}
               </div>
               {stats.primaryCTLimit > 0 ? (
                 <>
-                  <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+                  <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)] mt-1">
                     {stats.primaryCTEntries.toLocaleString()}
                   </div>
                   <div className="mt-1.5 h-1 rounded-full bg-[var(--pg-surface-elevated)] overflow-hidden">
@@ -397,17 +475,17 @@ export function NetworkPage({
                   </div>
                 </>
               ) : (
-                <div className="text-[30px] font-semibold tabular-nums text-[var(--pg-text-muted)] mt-1">—</div>
+                <div className="pg-kpi-num font-semibold text-[var(--pg-text-muted)] mt-1">—</div>
               )}
             </div>
 
-            <div className="px-5 py-4">
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
+              <div className="text-[11px] font-medium text-[var(--pg-text-muted)] truncate">
                 {t('network.wifiTotalTitle')}
               </div>
               {stats.apRadiosTotal > 0 ? (
                 <>
-                  <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
+                  <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)] mt-1">
                     {t('router.clientsUnit', { n: stats.wifiClientsTotal })}
                   </div>
                   <div className="text-[11px] text-[var(--pg-text-muted)] mt-1 tabular-nums truncate">
@@ -424,24 +502,21 @@ export function NetworkPage({
 
       {/* Empty State */}
       {!loading && devices.length === 0 ? (
-        <div className="pg-card rounded-2xl p-12 text-center">
-          <div className="w-12 h-12 rounded-2xl bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] text-[var(--pg-accent)] flex items-center justify-center mx-auto mb-3.5">
-            <Router className="w-6 h-6" />
-          </div>
-          <h3 className="text-base font-semibold text-[var(--pg-text)]">{t('network.emptyTitle')}</h3>
-          <p className="text-xs text-[var(--pg-text-secondary)] max-w-md mx-auto mt-1.5">
-            {t('network.emptyDesc')}
-          </p>
-          <button
-            onClick={onAddDevice}
-            className="pg-btn-primary mt-5 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" /> {t('network.addFirst')}
-          </button>
-        </div>
-      ) : viewMode === 'table' ? (
+        <section className="pg-card rounded-2xl">
+          <EmptyState
+            icon={<Router className="w-5 h-5" />}
+            title={t('network.emptyTitle')}
+            description={t('network.emptyDesc')}
+            action={
+              <Button variant="primary" size="md" icon={<Plus className="w-3.5 h-3.5" />} onClick={onAddDevice}>
+                {t('network.addFirst')}
+              </Button>
+            }
+          />
+        </section>
+      ) : effectiveView === 'table' ? (
         <section className="pg-card rounded-2xl overflow-hidden">
-          <div className="border-b border-[var(--pg-border-subtle)]">{toolbar}</div>
+          {toolbar}
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -459,7 +534,8 @@ export function NetworkPage({
                     <SortBtn label={t('network.col.throughput')} active={sortKey === 'net'} onClick={() => toggleSort('net')} />
                   </th>
                   <th className="py-2.5 px-2.5 whitespace-nowrap">{t('network.col.status')}</th>
-                  <th className="py-2.5 pl-2.5 pr-4 text-right whitespace-nowrap">{t('network.col.scrape')}</th>
+                  <th className="hidden lg:table-cell py-2.5 px-2.5 text-right whitespace-nowrap">{t('network.col.scrape')}</th>
+                  <th className="py-2.5 pl-1 pr-3 w-10 sticky right-0 bg-[var(--pg-surface)]/90" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--pg-border-subtle)] text-xs">
@@ -643,13 +719,17 @@ export function NetworkPage({
                         )}
                       </td>
 
-                      <td className="py-3.5 pl-2.5 pr-4 text-right whitespace-nowrap">
+                      <td className="hidden lg:table-cell py-3.5 px-2.5 text-right whitespace-nowrap">
                         <div className="font-mono text-[11px] text-[var(--pg-text-secondary)] tabular-nums">
                           {h.router && h.router.scrape_ms > 0 ? `${h.router.scrape_ms} ms` : t('status.pending')}
                         </div>
                         <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums">
                           {formatRelativeTime(h.last_seen_at)}
                         </div>
+                      </td>
+
+                      <td className="py-3.5 pl-1 pr-3 text-right whitespace-nowrap sticky right-0 bg-[var(--pg-surface)]/90">
+                        {renderRowMoreMenu(h)}
                       </td>
                     </tr>
                   );
@@ -659,9 +739,9 @@ export function NetworkPage({
           </div>
         </section>
       ) : (
-        <div className="space-y-4">
-          <div className="pg-card rounded-2xl overflow-hidden">{toolbar}</div>
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+        <section className="pg-card rounded-2xl overflow-hidden">
+          {toolbar}
+          <div className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredDevices.map((h) => {
               const isOffline = h.status !== 'online';
               const role = resolveRole(h);
@@ -672,7 +752,7 @@ export function NetworkPage({
                 <div
                   key={h.id}
                   onClick={() => onSelectDevice(h.id)}
-                  className="pg-card pg-card-hover rounded-2xl p-4 cursor-pointer space-y-3.5"
+                  className="rounded-xl border border-[var(--pg-border)] bg-[var(--pg-surface-elevated)]/40 hover:bg-[var(--pg-surface-hover)] hover:border-[var(--pg-border-strong)] p-4 cursor-pointer space-y-3.5 transition-colors duration-150"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -682,7 +762,7 @@ export function NetworkPage({
                           <span className={isOffline ? 'text-[var(--pg-text-secondary)]' : 'text-[var(--pg-text)]'}>
                             {h.name}
                           </span>
-                          <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] shrink-0">
+                          <span className="text-[11px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--pg-surface)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] shrink-0">
                             {roleLabel(role)}
                           </span>
                           {renderAlertPill(h.id)}
@@ -693,9 +773,12 @@ export function NetworkPage({
                         </div>
                       </div>
                     </div>
-                    <span className="text-[11px] font-mono text-[var(--pg-text-secondary)] shrink-0 tabular-nums">
-                      {h.router && h.router.scrape_ms > 0 ? `${h.router.scrape_ms} ms` : formatRelativeTime(h.last_seen_at)}
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[11px] font-mono text-[var(--pg-text-muted)] tabular-nums">
+                        {h.router && h.router.scrape_ms > 0 ? `${h.router.scrape_ms} ms` : formatRelativeTime(h.last_seen_at)}
+                      </span>
+                      {renderRowMoreMenu(h)}
+                    </div>
                   </div>
 
                   {h.latest ? (
@@ -783,7 +866,19 @@ export function NetworkPage({
               );
             })}
           </div>
-        </div>
+        </section>
+      )}
+
+      {settingsDevice && (
+        <HostSettingsModal
+          host={settingsDevice}
+          onClose={() => setSettingsDevice(null)}
+          onUpdated={onChanged}
+          onDeleted={() => {
+            setSettingsDevice(null);
+            onChanged();
+          }}
+        />
       )}
     </div>
   );

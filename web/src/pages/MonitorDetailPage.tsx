@@ -15,6 +15,7 @@ import { HeartbeatBar } from '../components/HeartbeatBar';
 import { MonitorFormModal } from '../components/MonitorFormModal';
 import { QuickMuteMenu } from '../components/QuickMuteMenu';
 import { ChartSyncProvider, SyncChart } from '../components/SyncChart';
+import { Button, ConfirmDialog, MoreMenu, PageHeader, Segmented } from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type {
@@ -57,6 +58,7 @@ export function MonitorDetailPage({
   const [checking, setChecking] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
 
   const loadDetail = useCallback(async () => {
@@ -98,9 +100,14 @@ export function MonitorDetailPage({
   };
 
   const handleDelete = async () => {
-    await api.deleteMonitor(monitorId);
-    onChanged();
-    onBack();
+    setDeleting(true);
+    try {
+      await api.deleteMonitor(monitorId);
+      onChanged();
+      onBack();
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const latencySeries = useMemo(() => {
@@ -164,36 +171,35 @@ export function MonitorDetailPage({
 
   return (
     <div className="max-w-[1360px] mx-auto space-y-5">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="space-y-1 min-w-0">
-          <button
-            onClick={onBack}
-            className="inline-flex items-center gap-1 text-xs text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] transition-colors duration-150"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" /> {t('monDetail.back')}
-          </button>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-lg font-semibold tracking-tight text-[var(--pg-text)] truncate">{m.name}</h1>
-            <span className={`px-2 py-0.5 rounded-md border text-xs font-medium whitespace-nowrap ${statusBadge}`}>
+      {/* Unified Detail PageHeader */}
+      <PageHeader
+        compact
+        onBack={onBack}
+        backLabel={t('monDetail.back')}
+        title={m.name}
+        badges={
+          <>
+            <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap ${statusBadge}`}>
               {statusLabel(m.status)}
             </span>
-            <span className="px-2 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[11px] font-mono uppercase text-[var(--pg-text-secondary)]">
+            <span className="px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[11px] font-mono uppercase text-[var(--pg-text-secondary)]">
               {m.type}
             </span>
             {m.has_proxy && (
-              <span className="px-2 py-0.5 rounded bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[11px] font-mono text-[var(--pg-info)]">
+              <span className="px-2 py-0.5 rounded-full bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[11px] font-mono text-[var(--pg-info)]">
                 {m.proxy_display}
               </span>
             )}
             {!m.has_proxy && m.use_default_proxy && (
-              <span className="px-2 py-0.5 rounded bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[11px] font-mono text-[var(--pg-info)]">
+              <span className="px-2 py-0.5 rounded-full bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[11px] font-mono text-[var(--pg-info)]">
                 {t('monitors.defaultProxy')}
                 {detail.default_proxy_display ? ` · ${detail.default_proxy_display}` : ''}
               </span>
             )}
-          </div>
-          <div className="text-xs font-mono text-[var(--pg-text-secondary)] truncate">
+          </>
+        }
+        subtitle={
+          <span className="font-mono text-xs text-[var(--pg-text-secondary)] break-all">
             {t('monDetail.metaLine', {
               target: m.target,
               interval: m.interval_sec,
@@ -201,68 +207,58 @@ export function MonitorDetailPage({
               retries: m.retry_count,
               fail: m.failure_threshold,
             })}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <QuickMuteMenu
-            entityType="probe"
-            entityId={m.id}
-            entityName={m.name}
-            activeSilence={activeSilences.find(
-              (s) =>
-                (s.entity_type === '' && s.entity_id === '') ||
-                (s.entity_type === 'probe' && (s.entity_id === '' || s.entity_id === m.id)),
-            )}
-            onChanged={onAlertsChanged}
-          />
-          <button
-            onClick={handleCheckNow}
-            disabled={checking}
-            className="px-3 py-1.5 rounded-lg border border-[var(--pg-border-strong)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
-            {t('monDetail.checkNow')}
-          </button>
-          <button
-            onClick={handleTogglePause}
-            className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-          >
-            {m.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 text-[var(--pg-ok)]" />}
-            {m.enabled ? t('monDetail.pause') : t('monDetail.resume')}
-          </button>
-          <button
-            onClick={() => setShowEdit(true)}
-            className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-          >
-            <Edit3 className="w-3.5 h-3.5" /> {t('common.edit')}
-          </button>
-          {!confirmDelete ? (
-            <button
-              onClick={() => setConfirmDelete(true)}
-              className="p-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-muted)] hover:text-[var(--pg-danger)] hover:border-[var(--pg-danger-border)] transition-colors duration-150"
-              title={t('common.delete')}
+          </span>
+        }
+        actions={
+          <>
+            <QuickMuteMenu
+              entityType="probe"
+              entityId={m.id}
+              entityName={m.name}
+              activeSilence={activeSilences.find(
+                (s) =>
+                  (s.entity_type === '' && s.entity_id === '') ||
+                  (s.entity_type === 'probe' && (s.entity_id === '' || s.entity_id === m.id)),
+              )}
+              onChanged={onAlertsChanged}
+            />
+            <Button
+              variant="secondary"
+              size="md"
+              loading={checking}
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={handleCheckNow}
             >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          ) : (
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={handleDelete}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--pg-danger-solid)] text-[var(--pg-danger-fg)] text-xs font-semibold whitespace-nowrap"
-              >
-                {t('common.confirmDelete')}
-              </button>
-              <button
-                onClick={() => setConfirmDelete(false)}
-                className="text-xs text-[var(--pg-text-muted)] px-1.5"
-              >
-                {t('common.cancel')}
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
+              {t('monDetail.checkNow')}
+            </Button>
+            <MoreMenu
+              size="md"
+              items={[
+                {
+                  id: 'toggle-pause',
+                  label: m.enabled ? t('monDetail.pause') : t('monDetail.resume'),
+                  icon: m.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 text-[var(--pg-ok)]" />,
+                  onClick: handleTogglePause,
+                },
+                {
+                  id: 'edit',
+                  label: t('common.edit'),
+                  icon: <Edit3 className="w-3.5 h-3.5" />,
+                  onClick: () => setShowEdit(true),
+                },
+                {
+                  id: 'delete',
+                  label: t('common.delete'),
+                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                  danger: true,
+                  dividerBefore: true,
+                  onClick: () => setConfirmDelete(true),
+                },
+              ]}
+            />
+          </>
+        }
+      />
 
       {/* Active Incidents Strip */}
       {(() => {
@@ -302,39 +298,39 @@ export function MonitorDetailPage({
 
       {/* Unified KPI Summary Ribbon */}
       <section className="pg-card rounded-2xl overflow-hidden">
-        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--pg-border-subtle)]">
-          <div className="px-5 py-4">
-            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-[var(--pg-border-subtle)]">
+          <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
+            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1 truncate">
               {t('monDetail.uptime24h')}
             </div>
-            <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)]">
+            <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)]">
               {stats.total_checks_24h > 0 ? `${stats.uptime_24h.toFixed(2)}%` : '—'}
             </div>
-            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums">
+            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums truncate">
               {t('monDetail.checksOk', { ok: stats.ok_checks_24h, total: stats.total_checks_24h })}
             </div>
           </div>
 
-          <div className="px-5 py-4">
-            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+          <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
+            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1 truncate">
               {t('monDetail.uptime7d30d')}
             </div>
-            <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)]">
+            <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)]">
               {stats.uptime_7d > 0 ? `${stats.uptime_7d.toFixed(2)}%` : '—'}
             </div>
-            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums">
+            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums truncate">
               {t('monDetail.uptime30d', { val: stats.uptime_30d > 0 ? `${stats.uptime_30d.toFixed(2)}%` : '—' })}
             </div>
           </div>
 
-          <div className="px-5 py-4">
-            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+          <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
+            <div className="text-[11px] font-medium text-[var(--pg-text-muted)] mb-1 truncate">
               {t('monDetail.latency24h')}
             </div>
-            <div className="text-[30px] font-semibold tracking-tight tabular-nums text-[var(--pg-text)]">
+            <div className="pg-kpi-num font-semibold tracking-tight text-[var(--pg-text)]">
               {stats.avg_latency_ms > 0 ? `${Math.round(stats.avg_latency_ms)} ms` : '—'}
             </div>
-            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums">
+            <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1 tabular-nums truncate">
               {t('monDetail.p95Last', {
                 p95: stats.p95_latency_ms > 0 ? `${Math.round(stats.p95_latency_ms)} ms` : '—',
                 last: m.last_check_at ? ` · ${m.last_latency_ms}ms` : '',
@@ -342,20 +338,20 @@ export function MonitorDetailPage({
             </div>
           </div>
 
-          <div className="px-5 py-4">
+          <div className="px-4 sm:px-5 py-3.5 sm:py-4 min-w-0">
             <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
-              <span>{t('monDetail.tlsCert')}</span>
+              <span className="truncate">{t('monDetail.tlsCert')}</span>
               {m.tls_expiry_at > 0 &&
                 (m.tls_verified ? (
-                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--pg-ok)]" />
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--pg-ok)] shrink-0" />
                 ) : (
-                  <ShieldAlert className="w-3.5 h-3.5 text-[var(--pg-warn)]" />
+                  <ShieldAlert className="w-3.5 h-3.5 text-[var(--pg-warn)] shrink-0" />
                 ))}
             </div>
             {m.tls_expiry_at > 0 ? (
               <>
                 <div
-                  className={`text-[30px] font-semibold tracking-tight tabular-nums ${
+                  className={`pg-kpi-num font-semibold tracking-tight ${
                     m.tls_days_left <= 0
                       ? 'text-[var(--pg-danger)]'
                       : m.tls_days_left <= (m.config?.cert_warn_days || 14)
@@ -376,7 +372,7 @@ export function MonitorDetailPage({
               </>
             ) : (
               <>
-                <div className="text-[30px] font-semibold text-[var(--pg-text-muted)]">—</div>
+                <div className="pg-kpi-num font-semibold text-[var(--pg-text-muted)]">—</div>
                 <div className="text-[11px] text-[var(--pg-text-secondary)] mt-1">
                   {m.type === 'tcp' ? t('monDetail.nonTls') : t('monDetail.noTls')}
                 </div>
@@ -422,38 +418,26 @@ export function MonitorDetailPage({
         <HeartbeatBar checks={recent_checks} slots={60} />
       </div>
 
-      {/* Latency Trend Chart */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-end">
-          <div className="inline-flex items-center gap-0.5 rounded-[10px] border border-[var(--pg-border)] bg-[var(--pg-surface)] p-0.5">
-            {RANGES.map((r) => (
-              <button
-                key={r}
-                onClick={() => setRange(r)}
-                className={`px-2.5 py-1 rounded-md text-xs font-mono transition-colors duration-150 ${
-                  range === r
-                    ? 'bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] font-semibold'
-                    : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text)]'
-                }`}
-              >
-                {r}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <ChartSyncProvider>
-          <SyncChart
-            title={t('monDetail.chartTitle')}
-            subtitle={t('monDetail.chartSubtitle', { count: results.length, range })}
-            series={latencySeries}
-            height={190}
-            minMax={10}
-            formatValue={(v) => `${Math.round(v)} ms`}
-            includeDate={range === '7d' || range === '30d'}
-          />
-        </ChartSyncProvider>
-      </div>
+      {/* Latency Trend Chart with integrated time-range selector */}
+      <ChartSyncProvider>
+        <SyncChart
+          title={t('monDetail.chartTitle')}
+          subtitle={t('monDetail.chartSubtitle', { count: results.length, range })}
+          headerRight={
+            <Segmented
+              size="sm"
+              value={range}
+              onChange={setRange}
+              options={RANGES.map((r) => ({ value: r, label: <span className="font-mono">{r}</span> }))}
+            />
+          }
+          series={latencySeries}
+          height={190}
+          minMax={10}
+          formatValue={(v) => `${Math.round(v)} ms`}
+          includeDate={range === '7d' || range === '30d'}
+        />
+      </ChartSyncProvider>
 
       {/* Recent Check History Table */}
       <div className="pg-card rounded-2xl overflow-hidden">
@@ -547,6 +531,16 @@ export function MonitorDetailPage({
             loadDetail();
             onChanged();
           }}
+        />
+      )}
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title={t('common.deleteConfirmTitle', { name: m.name })}
+          description={t('common.confirmAction')}
+          loading={deleting}
+          onConfirm={handleDelete}
+          onCancel={() => setConfirmDelete(false)}
         />
       )}
     </div>

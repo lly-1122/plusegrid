@@ -1,17 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Globe,
-  Info,
+  HardDrive,
+  HeartPulse,
+  Plus,
   Router,
   Server,
   ShieldAlert,
 } from 'lucide-react';
 import { api, formatBytesRate, formatClock } from '../api/client';
+import { HealthGauge } from '../components/HealthGauge';
+import { OverviewTrendChart, type TrendSeries } from '../components/OverviewTrendChart';
 import { TopologyStrip } from '../components/TopologyStrip';
+import { Button, DropdownMenu, Segmented } from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type {
@@ -39,6 +46,8 @@ interface OverviewPageProps {
   onSelectMonitor: (id: string) => void;
   onSelectIncident: (id: string) => void;
   onNavigateTab: (tab: 'hosts' | 'network' | 'monitors' | 'incidents') => void;
+  onAddHost: () => void;
+  onAddDevice: () => void;
   onAddMonitor: () => void;
 }
 
@@ -78,12 +87,16 @@ export function OverviewPage({
   onSelectMonitor,
   onSelectIncident,
   onNavigateTab,
+  onAddHost,
+  onAddDevice,
   onAddMonitor,
 }: OverviewPageProps) {
   const { locale, t, formatRelativeTime, formatDurationSec, statusLabel, entityTypeLabel } = useI18n();
   const [recentIncidents, setRecentIncidents] = useState<Incident[]>([]);
   const [stoppedContainerNames, setStoppedContainerNames] = useState<Record<string, string[]>>({});
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [chartMode, setChartMode] = useState<'line' | 'bar'>('line');
+  const [chartSeries, setChartSeries] = useState<'flow' | 'level'>('flow');
 
   const fetchHistory = useCallback(async () => {
     try {
@@ -510,6 +523,31 @@ export function OverviewPage({
     });
   }, [networkDevices, serverHosts, monitors, recentIncidents, nowSec, locale, t, onSelectNetwork, onSelectHost, onSelectMonitor]);
 
+  // 24h alert trend buckets aligned to wall-clock half hours (48 x 30min)
+  const trend = useMemo(() => {
+    const end = Math.ceil(nowSec / BUCKET_SEC) * BUCKET_SEC;
+    const start = end - BUCKET_COUNT * BUCKET_SEC;
+    const starts = Array.from({ length: BUCKET_COUNT }, (_, i) => start + i * BUCKET_SEC);
+    const triggered = new Array<number>(BUCKET_COUNT).fill(0);
+    const resolved = new Array<number>(BUCKET_COUNT).fill(0);
+    const critical = new Array<number>(BUCKET_COUNT).fill(0);
+    const warning = new Array<number>(BUCKET_COUNT).fill(0);
+    const bucketOf = (ts: number) =>
+      Math.max(0, Math.min(BUCKET_COUNT - 1, Math.floor((ts - start) / BUCKET_SEC)));
+    for (const inc of recentIncidents) {
+      if (inc.triggered_at >= start && inc.triggered_at < end) {
+        const idx = bucketOf(inc.triggered_at);
+        triggered[idx] += 1;
+        if (inc.severity === 'critical') critical[idx] += 1;
+        else warning[idx] += 1;
+      }
+      if (inc.resolved_at && inc.resolved_at >= start && inc.resolved_at < end) {
+        resolved[bucketOf(inc.resolved_at)] += 1;
+      }
+    }
+    return { starts, triggered, resolved, critical, warning };
+  }, [recentIncidents, nowSec]);
+
   // Global posture counts
   const totalNodes = serverHosts.length + networkDevices.length;
   const onlineNodes = serverSummary.online + netStats.online;
@@ -536,139 +574,754 @@ export function OverviewPage({
         : t('overview.banner.monUp', { up: monitorSummary.up, total: monitorSummary.total });
 
   const latestSix = recentIncidents.slice(0, 6);
+  const resolved24hCount = useMemo(
+    () =>
+      recentIncidents.filter(
+        (inc) => inc.status === 'resolved' && inc.resolved_at && inc.resolved_at >= nowSec - 86400,
+      ).length,
+    [recentIncidents, nowSec],
+  );
+
+  const onlineRatio = totalNodes > 0 ? onlineNodes / totalNodes : 0;
+  const onlinePctLabel = totalNodes > 0 ? `${(onlineRatio * 100).toFixed(1)}%` : '—';
+
+  const toneDot = (total: number, ok: number) =>
+    total <= 0
+      ? 'bg-[var(--pg-text-muted)]'
+      : ok >= total
+        ? 'bg-[var(--pg-ok-solid)]'
+        : ok <= 0
+          ? 'bg-[var(--pg-danger-solid)]'
+          : 'bg-[var(--pg-warn-solid)]';
+
+  const deckTiles = [
+    {
+      id: 'hosts',
+      icon: <Server className="w-4 h-4" />,
+      label: t('overview.deck.tileHosts'),
+      meta: `${serverSummary.online}/${serverSummary.total}`,
+      dot: toneDot(serverSummary.total, serverSummary.online),
+      onClick: () => onNavigateTab('hosts'),
+    },
+    {
+      id: 'network',
+      icon: <Router className="w-4 h-4" />,
+      label: t('overview.deck.tileNetwork'),
+      meta: `${netStats.online}/${netStats.total}`,
+      dot: toneDot(netStats.total, netStats.online),
+      onClick: () => onNavigateTab('network'),
+    },
+    {
+      id: 'monitors',
+      icon: <Globe className="w-4 h-4" />,
+      label: t('overview.deck.tileMonitors'),
+      meta: `${monitorSummary.up}/${monitorSummary.total}`,
+      dot: toneDot(monitorSummary.total - monitorSummary.paused, monitorSummary.up),
+      onClick: () => onNavigateTab('monitors'),
+    },
+    {
+      id: 'incidents',
+      icon: <ShieldAlert className="w-4 h-4" />,
+      label: t('overview.deck.tileIncidents'),
+      meta: `${incidentSummary.active_total}`,
+      dot:
+        incidentSummary.active_total === 0
+          ? 'bg-[var(--pg-ok-solid)]'
+          : incidentSummary.critical > 0
+            ? 'bg-[var(--pg-danger-solid)]'
+            : 'bg-[var(--pg-warn-solid)]',
+      onClick: () => onNavigateTab('incidents'),
+    },
+  ];
+
+  const kpis: {
+    id: string;
+    label: string;
+    color: string;
+    value: string | number;
+    suffix?: string;
+    onClick: () => void;
+  }[] = [
+    {
+      id: 'nodes',
+      label: t('overview.kpi.nodes'),
+      color: 'var(--pg-info)',
+      value: onlineNodes,
+      suffix: totalNodes > 0 ? `/ ${totalNodes}` : undefined,
+      onClick: () => onNavigateTab('hosts'),
+    },
+    {
+      id: 'active',
+      label: t('overview.kpi.activeAlerts'),
+      color: 'var(--pg-danger)',
+      value: incidentSummary.active_total,
+      onClick: () => onNavigateTab('incidents'),
+    },
+    {
+      id: 'triggered',
+      label: t('overview.kpi.triggered24h'),
+      color: 'var(--pg-warn)',
+      value: incidentSummary.triggered_24h,
+      onClick: () => onNavigateTab('incidents'),
+    },
+    {
+      id: 'mttr',
+      label: t('overview.kpi.mttr'),
+      color: 'var(--pg-violet)',
+      value: incidentSummary.avg_mttr_24h_sec > 0 ? formatDurationSec(incidentSummary.avg_mttr_24h_sec) : '—',
+      onClick: () => onNavigateTab('incidents'),
+    },
+    {
+      id: 'uptime',
+      label: t('overview.kpi.uptime'),
+      color: 'var(--pg-ok)',
+      value:
+        monitorSummary.total > 0 && monitorSummary.paused < monitorSummary.total
+          ? `${monitorSummary.uptime_24h.toFixed(2)}%`
+          : '—',
+      onClick: () => onNavigateTab('monitors'),
+    },
+  ];
+
+  const trendSeries: TrendSeries[] =
+    chartSeries === 'flow'
+      ? [
+          { key: 'triggered', label: t('overview.chart.triggered'), color: 'var(--pg-chart-1)', values: trend.triggered },
+          { key: 'resolved', label: t('overview.chart.resolved'), color: 'var(--pg-chart-2)', values: trend.resolved },
+        ]
+      : [
+          { key: 'critical', label: t('overview.chart.critical'), color: 'var(--pg-chart-1)', values: trend.critical },
+          { key: 'warning', label: t('overview.chart.warning'), color: 'var(--pg-chart-4)', values: trend.warning },
+        ];
+
+  let resAlert: { text: string; tone: 'danger' | 'warn' } | null = null;
+  if (offlineNodes > 0) resAlert = { text: t('overview.res.alertOffline', { n: offlineNodes }), tone: 'danger' };
+  else if (criticalCount > 0) resAlert = { text: t('overview.res.alertAttention', { n: actionableCount }), tone: 'danger' };
+  else if (actionableCount > 0) resAlert = { text: t('overview.res.alertAttention', { n: actionableCount }), tone: 'warn' };
+
+  const ctTotal = serverSummary.containers_total;
+  const ctRun = serverSummary.containers_running;
+  const ctBlocks = Math.min(Math.max(ctTotal, 0), 16);
+  const ctFilled = ctTotal > 0 ? Math.round((ctRun / ctTotal) * ctBlocks) : 0;
+
+  const layerCols: {
+    id: string;
+    icon: ReactNode;
+    title: string;
+    sub: string;
+    onClick: () => void;
+    rows: { label: string; value: ReactNode; tone?: string }[];
+  }[] = [
+    {
+      id: 'network',
+      icon: <Router className="w-4 h-4" />,
+      title: t('overview.layer.network'),
+      sub: t('overview.layer.online', { online: netStats.online, total: netStats.total }),
+      onClick: () => onNavigateTab('network'),
+      rows: [
+        {
+          label: t('overview.layer.throughput'),
+          value: `↓${formatBytesRate(netStats.gwRx)} · ↑${formatBytesRate(netStats.gwTx)}`,
+        },
+        {
+          label: t('overview.layer.conntrack'),
+          value:
+            netStats.ctLimit > 0
+              ? `${netStats.ctEntries.toLocaleString()} / ${netStats.ctLimit.toLocaleString()}`
+              : '—',
+        },
+        {
+          label: t('overview.layer.guardWifi'),
+          value: (
+            <>
+              {netStats.guardTotal > 0 ? (
+                <span
+                  className={
+                    netStats.guardOk === netStats.guardTotal
+                      ? 'text-[var(--pg-ok)]'
+                      : 'text-[var(--pg-danger)]'
+                  }
+                >
+                  {t('overview.layer.guardSummary', { ok: netStats.guardOk, total: netStats.guardTotal })}
+                </span>
+              ) : null}
+              {netStats.guardTotal > 0 && netStats.hasWifi ? ' · ' : ''}
+              {netStats.hasWifi
+                ? t('overview.layer.wifiClients', { n: netStats.wifiClients })
+                : netStats.guardTotal === 0
+                  ? '—'
+                  : ''}
+            </>
+          ),
+        },
+      ],
+    },
+    {
+      id: 'compute',
+      icon: <Server className="w-4 h-4" />,
+      title: t('overview.layer.compute'),
+      sub: t('overview.layer.online', { online: serverSummary.online, total: serverSummary.total }),
+      onClick: () => onNavigateTab('hosts'),
+      rows: [
+        {
+          label: t('overview.layer.avgCpu'),
+          value: serverSummary.online > 0 ? `${serverSummary.avg_cpu.toFixed(1)}%` : '—',
+        },
+        {
+          label: t('overview.layer.avgMem'),
+          value: serverSummary.online > 0 ? `${serverSummary.avg_mem.toFixed(1)}%` : '—',
+        },
+        {
+          label: t('overview.layer.containers'),
+          value:
+            serverSummary.containers_total > 0
+              ? t('overview.layer.ctRunning', {
+                  run: serverSummary.containers_running,
+                  total: serverSummary.containers_total,
+                })
+              : '—',
+          tone:
+            serverSummary.containers_total > serverSummary.containers_running
+              ? 'text-[var(--pg-warn)]'
+              : undefined,
+        },
+      ],
+    },
+    {
+      id: 'service',
+      icon: <Globe className="w-4 h-4" />,
+      title: t('overview.layer.service'),
+      sub:
+        monitorSummary.paused === monitorSummary.total && monitorSummary.total > 0
+          ? t('overview.layer.pausedNote', { n: monitorSummary.paused })
+          : `${monitorSummary.up}/${monitorSummary.total} ${t('status.up')}`,
+      onClick: () => onNavigateTab('monitors'),
+      rows: [
+        {
+          label: t('overview.layer.uptime24h'),
+          value:
+            monitorSummary.total > 0 && monitorSummary.paused < monitorSummary.total
+              ? `${monitorSummary.uptime_24h.toFixed(2)}%`
+              : '—',
+        },
+        {
+          label: t('overview.layer.avgLatency'),
+          value: monitorSummary.avg_latency_ms > 0 ? `${Math.round(monitorSummary.avg_latency_ms)} ms` : '—',
+        },
+        {
+          label: t('overview.layer.nearestTls'),
+          value: nearestTlsDays !== null ? t('overview.layer.tlsDays', { days: nearestTlsDays }) : '—',
+          tone: nearestTlsDays !== null && nearestTlsDays <= 14 ? 'text-[var(--pg-warn)]' : undefined,
+        },
+      ],
+    },
+  ];
 
   return (
-    <div className="space-y-4">
-      {/* ① Global Operational Posture Ribbon */}
-      <section className="pg-card pg-hero rounded-2xl overflow-hidden">
-        <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--pg-border-subtle)]">
-          <div className="lg:col-span-8 px-5 py-4 flex items-center gap-3.5 min-w-0">
-            <div
-              className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center ${
-                bannerTone === 'critical'
-                  ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
-                  : bannerTone === 'warning'
-                    ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
-                    : bannerTone === 'empty'
-                      ? 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)]'
-                      : 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)]'
-              }`}
-            >
-              {bannerTone === 'critical' ? (
-                <ShieldAlert className="w-5 h-5" />
-              ) : bannerTone === 'warning' ? (
-                <AlertTriangle className="w-5 h-5" />
-              ) : (
-                <CheckCircle2 className="w-5 h-5" />
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-[15.5px] font-semibold tracking-tight text-[var(--pg-text)] leading-snug">
-                {bannerTone === 'empty'
-                  ? t('overview.banner.empty')
-                  : criticalCount > 0
-                    ? t('overview.banner.critical', { n: criticalCount })
-                    : actionableCount > 0
-                      ? actionableCount === 1
-                        ? t('overview.banner.attentionOne')
-                        : t('overview.banner.attention', { n: actionableCount })
-                      : t('overview.banner.healthy')}
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_288px] gap-y-7">
+        {/* ① Overview deck — AgentMail promo-card analogue: status statement + quick-jump tiles */}
+        <section className="rounded-[8px] border border-[var(--pg-border-subtle)] bg-[var(--pg-deck)] p-5 min-w-0">
+          <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+            <div className="flex items-start gap-3 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-[6px] shrink-0 flex items-center justify-center bg-[var(--pg-deck-tile)] ${
+                  bannerTone === 'critical'
+                    ? 'text-[var(--pg-danger)]'
+                    : bannerTone === 'warning'
+                      ? 'text-[var(--pg-warn)]'
+                      : bannerTone === 'empty'
+                        ? 'text-[var(--pg-text-muted)]'
+                        : 'text-[var(--pg-ok)]'
+                }`}
+              >
+                {bannerTone === 'critical' ? (
+                  <ShieldAlert className="w-[18px] h-[18px]" />
+                ) : bannerTone === 'warning' ? (
+                  <AlertTriangle className="w-[18px] h-[18px]" />
+                ) : (
+                  <CheckCircle2 className="w-[18px] h-[18px]" />
+                )}
               </div>
-              <div className="text-xs text-[var(--pg-text-secondary)] mt-0.5 tabular-nums">
-                {t('overview.banner.summary', {
-                  online: onlineNodes,
-                  total: totalNodes,
-                  ctRun: serverSummary.containers_running,
-                  ctTotal: serverSummary.containers_total,
-                  monSummary: monSummaryStr,
-                })}
-              </div>
-              {activeIncidents.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {activeIncidents.slice(0, 2).map((inc) => {
-                    const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
-                    const loc = localizeIncidentText(inc, locale, isNet);
-                    return (
-                      <button
-                        key={inc.id}
-                        type="button"
-                        onClick={() => onSelectIncident(inc.id)}
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors duration-150 max-w-full ${
-                          inc.severity === 'critical'
-                            ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
-                            : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border border-[var(--pg-warn-border)]'
-                        }`}
-                      >
-                        <span className="truncate">{loc.title}</span>
-                        <ArrowRight className="w-3 h-3 shrink-0" />
-                      </button>
-                    );
+              <div className="min-w-0">
+                <div className="text-[15px] leading-6 font-medium text-[var(--pg-text)]">
+                  {bannerTone === 'empty'
+                    ? t('overview.banner.empty')
+                    : criticalCount > 0
+                      ? t('overview.banner.critical', { n: criticalCount })
+                      : actionableCount > 0
+                        ? actionableCount === 1
+                          ? t('overview.banner.attentionOne')
+                          : t('overview.banner.attention', { n: actionableCount })
+                        : t('overview.banner.healthy')}
+                </div>
+                <div className="text-xs leading-5 text-[var(--pg-text-secondary)] tabular-nums mt-0.5">
+                  {t('overview.banner.summary', {
+                    online: onlineNodes,
+                    total: totalNodes,
+                    ctRun: serverSummary.containers_running,
+                    ctTotal: serverSummary.containers_total,
+                    monSummary: monSummaryStr,
                   })}
                 </div>
+                {activeIncidents.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {activeIncidents.slice(0, 2).map((inc) => {
+                      const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
+                      const loc = localizeIncidentText(inc, locale, isNet);
+                      return (
+                        <button
+                          key={inc.id}
+                          type="button"
+                          onClick={() => onSelectIncident(inc.id)}
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] text-[11px] font-medium transition-colors duration-150 max-w-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] ${
+                            inc.severity === 'critical'
+                              ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
+                              : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border border-[var(--pg-warn-border)]'
+                          }`}
+                        >
+                          <span className="truncate">{loc.title}</span>
+                          <ArrowRight className="w-3 h-3 shrink-0" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('incidents')}
+              className="inline-flex items-center gap-1 text-[13px] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] py-0.5 rounded-[4px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] whitespace-nowrap"
+            >
+              {t('overview.head.viewIncidents')} <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {deckTiles.map((tile) => (
+              <button
+                key={tile.id}
+                type="button"
+                onClick={tile.onClick}
+                className="group h-10 rounded-[8px] bg-[var(--pg-deck-tile)] hover:bg-[var(--pg-deck-tile-hover)] px-3 flex items-center gap-2 min-w-0 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+              >
+                <span className="shrink-0 text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)] transition-colors duration-150">
+                  {tile.icon}
+                </span>
+                <span className="text-sm font-medium text-[var(--pg-text)] truncate">{tile.label}</span>
+                <span className="ml-auto shrink-0 inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[var(--pg-text-secondary)]">
+                  <span className={`w-1.5 h-1.5 rounded-full ${tile.dot}`} />
+                  {tile.meta}
+                  <ArrowRight className="w-3.5 h-3.5 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] transition-colors duration-150" />
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Rail top: two set-up CTA cards (AgentMail "Set up a webhook / Add a custom domain" analogue) */}
+        <aside className="flex flex-col gap-2.5 xl:pl-6 min-w-0">
+          <button
+            type="button"
+            onClick={onAddHost}
+            className="group flex-1 min-h-[64px] w-full rounded-[8px] border border-[var(--pg-border-subtle)] bg-[var(--pg-deck)] hover:bg-[var(--pg-deck-tile)] px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+          >
+            <span className="w-7 h-7 rounded-[6px] bg-[var(--pg-deck-icon)] flex items-center justify-center shrink-0 text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)] transition-colors duration-150">
+              <Server className="w-4 h-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium leading-5 text-[var(--pg-text)]">{t('layout.addHost')}</span>
+              <span className="block text-xs leading-4 text-[var(--pg-text-secondary)] truncate mt-0.5">
+                {t('overview.cta.addHostDesc')}
+              </span>
+            </span>
+            <ArrowRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] shrink-0 transition-colors duration-150" />
+          </button>
+          <button
+            type="button"
+            onClick={onAddMonitor}
+            className="group flex-1 min-h-[64px] w-full rounded-[8px] border border-[var(--pg-border-subtle)] bg-[var(--pg-deck)] hover:bg-[var(--pg-deck-tile)] px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+          >
+            <span className="w-7 h-7 rounded-[6px] bg-[var(--pg-deck-icon)] flex items-center justify-center shrink-0 text-[var(--pg-text-secondary)] group-hover:text-[var(--pg-text)] transition-colors duration-150">
+              <Globe className="w-4 h-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium leading-5 text-[var(--pg-text)]">{t('layout.addMonitor')}</span>
+              <span className="block text-xs leading-4 text-[var(--pg-text-secondary)] truncate mt-0.5">
+                {t('overview.cta.addMonitorDesc')}
+              </span>
+            </span>
+            <ArrowRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] shrink-0 transition-colors duration-150" />
+          </button>
+        </aside>
+
+        {/* ② Main column */}
+        <div className="min-w-0 xl:pr-6">
+          {/* Heading row: "Still at it, ha?" analogue */}
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0">
+              <h1 className="text-[24px] leading-8 font-medium tracking-[-0.6px] text-[var(--pg-text)]">
+                {t('nav.overview')}
+              </h1>
+              <p className="text-[13px] leading-5 text-[var(--pg-text-muted)] mt-1">{t('page.sub.overview')}</p>
+            </div>
+            <DropdownMenu
+              widthClass="w-64"
+              items={[
+                {
+                  id: 'add-host',
+                  label: t('layout.addHost'),
+                  desc: t('layout.addHostDesc'),
+                  icon: <Server className="w-4 h-4 text-[var(--pg-accent)]" />,
+                  onClick: onAddHost,
+                },
+                {
+                  id: 'add-network',
+                  label: t('layout.addNetwork'),
+                  desc: t('layout.addNetworkDesc'),
+                  icon: <Router className="w-4 h-4 text-[var(--pg-accent)]" />,
+                  onClick: onAddDevice,
+                },
+                {
+                  id: 'add-monitor',
+                  label: t('layout.addMonitor'),
+                  desc: t('layout.addMonitorDesc'),
+                  icon: <Globe className="w-4 h-4 text-[var(--pg-accent)]" />,
+                  onClick: onAddMonitor,
+                },
+              ]}
+              trigger={({ open, toggle }) => (
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  iconRight={<ChevronDown className="w-3.5 h-3.5 opacity-80" />}
+                  aria-expanded={open}
+                  aria-haspopup="menu"
+                  onClick={toggle}
+                >
+                  {t('layout.add')}
+                </Button>
+              )}
+            />
+          </div>
+
+          {/* KPI strip — five bordered cells with coloured squares */}
+          <section className="mt-4 rounded-[8px] border border-[var(--pg-border)] bg-[var(--pg-border)] overflow-hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-px">
+            {kpis.map((k) => (
+              <button
+                key={k.id}
+                type="button"
+                onClick={k.onClick}
+                className="group text-left bg-[var(--pg-canvas)] hover:bg-[var(--pg-surface-hover)] px-4 py-[14px] min-w-0 transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pg-focus-ring)]"
+              >
+                <span className="flex items-center gap-2 text-sm leading-5 text-[var(--pg-text-muted)]">
+                  <span className="w-2 h-2 rounded-[2px] shrink-0" style={{ backgroundColor: k.color }} />
+                  <span className="truncate">{k.label}</span>
+                </span>
+                <span className="mt-1.5 flex items-baseline gap-1.5">
+                  <span className="pg-kpi-num text-[var(--pg-text)] whitespace-nowrap">{k.value}</span>
+                  {k.suffix ? (
+                    <span className="text-xs text-[var(--pg-text-muted)] tabular-nums">{k.suffix}</span>
+                  ) : null}
+                </span>
+              </button>
+            ))}
+            <div className="hidden sm:block lg:hidden bg-[var(--pg-canvas)]" aria-hidden="true" />
+          </section>
+
+          {/* Alert trend chart — borderless on canvas with Line/Bar toggle + series picker */}
+          <section className="mt-5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.chart.title')}</h2>
+                <p className="text-xs leading-4 text-[var(--pg-text-muted)] mt-0.5 tabular-nums">
+                  {t('overview.chart.subtitle')}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Segmented
+                  value={chartMode}
+                  onChange={setChartMode}
+                  options={[
+                    { value: 'line', label: t('overview.chart.line') },
+                    { value: 'bar', label: t('overview.chart.bar') },
+                  ]}
+                />
+                <DropdownMenu
+                  widthClass="w-60"
+                  items={[
+                    {
+                      id: 'flow',
+                      label: t('overview.chart.seriesFlow'),
+                      icon: (
+                        <SeriesDots
+                          colors={['var(--pg-chart-1)', 'var(--pg-chart-2)']}
+                          active={chartSeries === 'flow'}
+                        />
+                      ),
+                      onClick: () => setChartSeries('flow'),
+                    },
+                    {
+                      id: 'level',
+                      label: t('overview.chart.seriesLevel'),
+                      icon: (
+                        <SeriesDots
+                          colors={['var(--pg-chart-1)', 'var(--pg-chart-4)']}
+                          active={chartSeries === 'level'}
+                        />
+                      ),
+                      onClick: () => setChartSeries('level'),
+                    },
+                  ]}
+                  trigger={({ open, toggle }) => (
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      iconRight={<ChevronDown className="w-3.5 h-3.5 opacity-70" />}
+                      aria-expanded={open}
+                      aria-haspopup="menu"
+                      onClick={toggle}
+                    >
+                      {chartSeries === 'flow' ? t('overview.chart.seriesFlow') : t('overview.chart.seriesLevel')}
+                    </Button>
+                  )}
+                />
+              </div>
+            </div>
+            <div className="mt-3">
+              <OverviewTrendChart
+                bucketStarts={trend.starts}
+                bucketSec={BUCKET_SEC}
+                series={trendSeries}
+                mode={chartMode}
+                height={236}
+                emptyLabel={t('overview.chart.empty')}
+              />
+            </div>
+          </section>
+
+          {/* Latest incidents — "Latest conversations" analogue */}
+          <section className="mt-6 border-t border-[var(--pg-border-subtle)] pt-5 min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.events.title')}</h2>
+                <p className="text-xs leading-4 text-[var(--pg-text-muted)] mt-0.5 tabular-nums">
+                  {t('overview.events.subtitle', {
+                    active: activeIncidents.length,
+                    resolved: resolved24hCount,
+                  })}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('incidents')}
+                className="inline-flex items-center gap-1 text-sm text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] py-0.5 rounded-[4px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] whitespace-nowrap"
+              >
+                {t('overview.events.viewAll')} <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {latestSix.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[var(--pg-text-muted)]">{t('overview.recent.empty')}</div>
+            ) : (
+              <div className="mt-3 divide-y divide-[var(--pg-border-subtle)]">
+                {latestSix.map((inc) => {
+                  const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
+                  const loc = localizeIncidentText(inc, locale, isNet);
+                  const isResolved = inc.status === 'resolved';
+                  const bullet = isResolved
+                    ? 'bg-[var(--pg-text-muted)]'
+                    : inc.severity === 'critical'
+                      ? 'bg-[var(--pg-danger-solid)]'
+                      : 'bg-[var(--pg-warn-solid)]';
+                  return (
+                    <button
+                      key={inc.id}
+                      type="button"
+                      onClick={() => onSelectIncident(inc.id)}
+                      className="w-full text-left grid grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,230px)_minmax(0,1fr)_auto] items-center gap-x-3 px-2 py-3 rounded-[6px] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pg-focus-ring)]"
+                    >
+                      <span className={`w-2 h-2 rounded-[2px] shrink-0 ${bullet}`} />
+                      <span
+                        className={`text-sm leading-5 truncate ${
+                          isResolved
+                            ? 'font-normal text-[var(--pg-text-secondary)]'
+                            : 'font-medium text-[var(--pg-text)]'
+                        }`}
+                      >
+                        {loc.title}
+                      </span>
+                      <span className="hidden sm:block text-sm leading-5 text-[var(--pg-text-muted)] truncate">
+                        {entityTypeLabel(isNet ? 'network' : inc.entity_type)} · {inc.entity_name}
+                        {isResolved && inc.mttr_sec !== undefined ? ` · ${formatDurationSec(inc.mttr_sec)}` : ''}
+                      </span>
+                      <span className="text-sm leading-5 text-[var(--pg-text-muted)] tabular-nums whitespace-nowrap text-right">
+                        {formatRelativeTime(inc.triggered_at)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* ③ Rail: Operational health gauge + Resources (AgentMail Delivery health / Resources analogues) */}
+        <aside className="min-w-0 xl:border-l xl:border-[var(--pg-border-subtle)] xl:pl-6">
+          <section>
+            <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.health.title')}</h2>
+            <div className="mt-3 flex flex-col items-center">
+              <HealthGauge pct={onlineRatio} icon={<HeartPulse className="w-[18px] h-[18px]" strokeWidth={1.6} />} />
+              <div className="text-sm leading-5 text-[var(--pg-text-muted)] mt-2">{t('overview.health.rate')}</div>
+              <div className="pg-kpi-num text-[var(--pg-text)] mt-0.5">{onlinePctLabel}</div>
+            </div>
+            <div className="mt-4 grid grid-cols-3 border-y border-[var(--pg-border-subtle)] divide-x divide-[var(--pg-border-subtle)]">
+              {[
+                { label: t('overview.health.online'), value: onlineNodes },
+                { label: t('overview.health.offline'), value: offlineNodes },
+                { label: t('overview.health.activeAlerts'), value: incidentSummary.active_total },
+              ].map((s) => (
+                <div key={s.label} className="py-2.5 px-1 text-center min-w-0">
+                  <div className="text-xs leading-4 text-[var(--pg-text-muted)] truncate">{s.label}</div>
+                  <div className="text-[18px] leading-7 font-medium tabular-nums text-[var(--pg-text)] mt-0.5">
+                    {s.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('hosts')}
+              className="mt-2 w-full py-1.5 inline-flex items-center justify-center gap-1.5 text-sm text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150 rounded-[6px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+            >
+              {t('overview.health.viewDetails')} <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </section>
+
+          <section className="mt-5 border-t border-[var(--pg-border-subtle)] pt-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.res.title')}</h2>
+              <HardDrive className="w-4 h-4 text-[var(--pg-text-muted)]" />
+            </div>
+
+            {resAlert && (
+              <div
+                className={`mt-3 rounded-[8px] border px-3 py-2 text-xs leading-5 flex items-start gap-2 ${
+                  resAlert.tone === 'danger'
+                    ? 'bg-[var(--pg-danger-soft)] border-[var(--pg-danger-border)] text-[var(--pg-danger)]'
+                    : 'bg-[var(--pg-warn-soft)] border-[var(--pg-warn-border)] text-[var(--pg-warn)]'
+                }`}
+              >
+                <AlertCircle className="w-3.5 h-3.5 mt-[3px] shrink-0" />
+                <div className="min-w-0">
+                  {resAlert.text}{' '}
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('incidents')}
+                    className="font-medium underline underline-offset-[3px] hover:opacity-80 rounded-[2px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+                  >
+                    {t('overview.res.alertLink')} →
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4">
+              <div className="flex items-end justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs leading-4 text-[var(--pg-text-muted)]">{t('overview.res.containers')}</div>
+                  <div className="pg-kpi-num text-[var(--pg-text)] mt-1">{ctTotal > 0 ? ctRun : '—'}</div>
+                </div>
+                {ctTotal > 0 && (
+                  <span className="text-xs tabular-nums text-[var(--pg-text-muted)] bg-[var(--pg-surface-elevated)] rounded-[4px] px-1.5 py-0.5 mb-1">
+                    {ctRun} / {ctTotal}
+                  </span>
+                )}
+              </div>
+              {ctTotal > 0 ? (
+                <div className="mt-2 flex gap-1" aria-hidden="true">
+                  {Array.from({ length: ctBlocks }, (_, i) => (
+                    <span
+                      key={i}
+                      className="h-7 flex-1 rounded-[4px] transition-colors duration-150"
+                      style={{
+                        backgroundColor:
+                          i < ctFilled ? 'var(--pg-block)' : 'var(--pg-block-empty)',
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs text-[var(--pg-text-muted)] mt-2">{t('overview.res.containersEmpty')}</div>
               )}
             </div>
-          </div>
 
-          <div className="lg:col-span-4 grid grid-cols-2 divide-x divide-[var(--pg-border-subtle)]">
+            <div className="mt-4 space-y-2 text-xs tabular-nums">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--pg-text-muted)]">{t('overview.res.conntrack')}</span>
+                <span className="font-medium text-[var(--pg-text)]">
+                  {netStats.ctLimit > 0
+                    ? `${netStats.ctEntries.toLocaleString()} / ${netStats.ctLimit.toLocaleString()}`
+                    : '—'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--pg-text-muted)]">{t('overview.res.cert')}</span>
+                <span
+                  className={`font-medium ${
+                    nearestTlsDays !== null && nearestTlsDays <= 14
+                      ? 'text-[var(--pg-warn)]'
+                      : 'text-[var(--pg-text)]'
+                  }`}
+                >
+                  {nearestTlsDays !== null ? t('overview.res.certValue', { days: nearestTlsDays }) : '—'}
+                </span>
+              </div>
+            </div>
+
             <button
               type="button"
-              onClick={() => onNavigateTab('incidents')}
-              className="px-5 py-4 text-left hover:bg-[var(--pg-surface-hover)]/45 transition-colors duration-150"
+              onClick={() => onNavigateTab('hosts')}
+              className="mt-3 inline-flex items-center gap-1 text-sm text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] py-0.5 rounded-[4px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
             >
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
-                {t('overview.banner.triggered24h')}
-              </div>
-              <div className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
-                {incidentSummary.triggered_24h}
-              </div>
+              {t('overview.res.review')} <ArrowRight className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('incidents')}
-              className="px-5 py-4 text-left hover:bg-[var(--pg-surface-hover)]/45 transition-colors duration-150"
-            >
-              <div className="text-[11px] font-medium text-[var(--pg-text-muted)]">
-                {t('overview.banner.mttr24h')}
-              </div>
-              <div className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--pg-text)] mt-1 leading-tight">
-                {incidentSummary.avg_mttr_24h_sec > 0 ? formatDurationSec(incidentSummary.avg_mttr_24h_sec) : '—'}
-              </div>
-            </button>
+          </section>
+        </aside>
+      </div>
+
+      {/* ④ Request-Path Topology */}
+      <section className="pg-card rounded-2xl p-4 sm:p-5 flex flex-col min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="min-w-0">
+            <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.topo.title')}</h2>
+            <p className="text-xs text-[var(--pg-text-muted)] mt-0.5">{t('overview.topo.subtitle')}</p>
+          </div>
+          <div className="flex items-center gap-3 text-[11px] text-[var(--pg-text-muted)] whitespace-nowrap">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[var(--pg-ok-solid)]" />
+              {t('status.healthy')}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[var(--pg-warn-solid)]" />
+              {t('status.warning')}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[var(--pg-danger-solid)]" />
+              {t('overview.topo.offline')}
+            </span>
           </div>
         </div>
-      </section>
 
-      {/* ② Request-Path Topology (Left) + ③ Needs Attention (Right) */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Topology */}
-        <div className="lg:col-span-8 pg-card rounded-2xl p-4 sm:p-5 flex flex-col min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.topo.title')}</h2>
-              <p className="text-[11.5px] text-[var(--pg-text-muted)] mt-0.5">{t('overview.topo.subtitle')}</p>
+        <div className="flex-1 flex items-center">
+          {loading && totalNodes === 0 ? (
+            <div className="w-full py-12 text-center text-xs text-[var(--pg-text-muted)]">
+              {t('app.connecting')}
             </div>
-            <div className="flex items-center gap-3 text-[11px] text-[var(--pg-text-muted)] whitespace-nowrap">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-[var(--pg-ok-solid)]" />
-                {t('status.healthy')}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-[var(--pg-warn-solid)]" />
-                {t('status.warning')}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-[var(--pg-danger-solid)]" />
-                {t('overview.topo.offline')}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex-1 flex items-center">
-            {loading && totalNodes === 0 ? (
-              <div className="w-full py-12 text-center text-xs text-[var(--pg-text-muted)]">
-                {t('app.connecting')}
-              </div>
-            ) : (
+          ) : (
+            <div className="w-full max-w-[900px] mx-auto">
               <TopologyStrip
                 networkDevices={networkDevices}
                 serverHosts={serverHosts}
@@ -680,273 +1333,69 @@ export function OverviewPage({
                 onNavigateTab={onNavigateTab}
                 onAddMonitor={onAddMonitor}
               />
-            )}
-          </div>
-        </div>
-
-        {/* Needs Attention */}
-        <div className="lg:col-span-4 pg-card rounded-2xl overflow-hidden flex flex-col min-w-0">
-          <div className="px-5 py-3.5 border-b border-[var(--pg-border-subtle)] flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.attention.title')}</h2>
-            <span
-              className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full tabular-nums ${
-                attentionItems.some((i) => i.level === 'critical')
-                  ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
-                  : attentionItems.some((i) => i.level === 'warning')
-                    ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
-                    : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)]'
-              }`}
-            >
-              {attentionItems.length}
-            </span>
-          </div>
-
-          {attentionItems.length === 0 ? (
-            <div className="flex-1 px-5 py-10 flex flex-col items-center justify-center text-center">
-              <div className="w-9 h-9 rounded-xl bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] flex items-center justify-center mb-2.5">
-                <CheckCircle2 className="w-4.5 h-4.5" />
-              </div>
-              <div className="text-xs font-medium text-[var(--pg-text)]">{t('overview.attention.clearTitle')}</div>
-              <p className="text-[11.5px] text-[var(--pg-text-muted)] mt-1 max-w-[260px]">
-                {t('overview.attention.clearDesc')}
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--pg-border-subtle)] overflow-y-auto max-h-[268px]">
-              {attentionItems.slice(0, 6).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={item.onClick}
-                  className="w-full px-4 py-3 text-left hover:bg-[var(--pg-surface-hover)] flex items-start gap-3 transition-colors duration-150 group"
-                >
-                  <span
-                    className={`mt-0.5 w-6 h-6 rounded-lg shrink-0 flex items-center justify-center ${
-                      item.level === 'critical'
-                        ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
-                        : item.level === 'warning'
-                          ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
-                          : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)]'
-                    }`}
-                  >
-                    {item.level === 'critical' ? (
-                      <ShieldAlert className="w-3.5 h-3.5" />
-                    ) : item.level === 'warning' ? (
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                    ) : (
-                      <Info className="w-3.5 h-3.5" />
-                    )}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap ${
-                          item.level === 'critical'
-                            ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
-                            : item.level === 'warning'
-                              ? 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
-                              : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)]'
-                        }`}
-                      >
-                        {item.badge}
-                      </span>
-                      <span className="text-xs font-medium text-[var(--pg-text)] truncate">{item.title}</span>
-                    </div>
-                    <div className="text-[11.5px] text-[var(--pg-text-secondary)] truncate mt-0.5">{item.desc}</div>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] shrink-0 mt-1 transition-colors" />
-                </button>
-              ))}
             </div>
           )}
         </div>
       </section>
 
-      {/* ④ Three-Layer Health Cards: Network / Compute / Service */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {/* Network Layer */}
-        <button
-          type="button"
-          onClick={() => onNavigateTab('network')}
-          className="pg-card pg-card-hover rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] flex items-center justify-center shrink-0">
-                <Router className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.layer.network')}</div>
-                <div className="text-[11px] text-[var(--pg-text-muted)] tabular-nums">
-                  {t('overview.layer.online', { online: netStats.online, total: netStats.total })}
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] transition-colors" />
-          </div>
-
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)] whitespace-nowrap shrink-0">{t('overview.layer.throughput')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)] whitespace-nowrap">
-                ↓{formatBytesRate(netStats.gwRx)} · ↑{formatBytesRate(netStats.gwTx)}
+      {/* ⑤ Three-layer health strip — flat, hairline-divided like the KPI band above */}
+      <section className="grid grid-cols-1 md:grid-cols-3 border-y border-[var(--pg-border-subtle)] divide-y md:divide-y-0 md:divide-x divide-[var(--pg-border-subtle)]">
+        {layerCols.map((col) => (
+          <button
+            key={col.id}
+            type="button"
+            onClick={col.onClick}
+            className="group text-left px-4 py-4 md:px-5 md:first:pl-0 md:last:pr-0 flex flex-col gap-3 min-w-0 transition-colors duration-150 hover:bg-[var(--pg-surface-hover)] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pg-focus-ring)]"
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <span className="w-7 h-7 rounded-[6px] bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] flex items-center justify-center shrink-0">
+                {col.icon}
               </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)] whitespace-nowrap shrink-0">{t('overview.layer.conntrack')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)] whitespace-nowrap">
-                {netStats.ctLimit > 0
-                  ? `${netStats.ctEntries.toLocaleString()} / ${netStats.ctLimit.toLocaleString()}`
-                  : '—'}
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm leading-5 font-medium text-[var(--pg-text)] whitespace-nowrap truncate">
+                  {col.title}
+                </span>
+                <span className="block text-xs leading-4 text-[var(--pg-text-muted)] tabular-nums mt-0.5 whitespace-nowrap truncate">
+                  {col.sub}
+                </span>
               </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)] whitespace-nowrap shrink-0">{t('overview.layer.guardWifi')}</span>
-              <span className="font-medium text-[var(--pg-text)] whitespace-nowrap truncate">
-                {netStats.guardTotal > 0 ? (
-                  <span className={netStats.guardOk === netStats.guardTotal ? 'text-[var(--pg-ok)]' : 'text-[var(--pg-danger)]'}>
-                    {t('overview.layer.guardSummary', { ok: netStats.guardOk, total: netStats.guardTotal })}
+              <ChevronRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] shrink-0 transition-colors duration-150" />
+            </span>
+            <span className="block space-y-1.5 text-xs leading-4 tabular-nums">
+              {col.rows.map((r) => (
+                <span key={r.label} className="flex items-center justify-between gap-3 min-w-0">
+                  <span className="text-[var(--pg-text-muted)] whitespace-nowrap shrink-0">{r.label}</span>
+                  <span className={`font-medium text-right whitespace-nowrap truncate ${r.tone ?? 'text-[var(--pg-text)]'}`}>
+                    {r.value}
                   </span>
-                ) : null}
-                {netStats.guardTotal > 0 && netStats.hasWifi ? ' · ' : ''}
-                {netStats.hasWifi ? t('overview.layer.wifiClients', { n: netStats.wifiClients }) : netStats.guardTotal === 0 ? '—' : ''}
-              </span>
-            </div>
-          </div>
-        </button>
-
-        {/* Compute Layer */}
-        <button
-          type="button"
-          onClick={() => onNavigateTab('hosts')}
-          className="pg-card pg-card-hover rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] flex items-center justify-center shrink-0">
-                <Server className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.layer.compute')}</div>
-                <div className="text-[11px] text-[var(--pg-text-muted)] tabular-nums">
-                  {t('overview.layer.online', { online: serverSummary.online, total: serverSummary.total })}
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] transition-colors" />
-          </div>
-
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.avgCpu')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)]">
-                {serverSummary.online > 0 ? `${serverSummary.avg_cpu.toFixed(1)}%` : '—'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.avgMem')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)]">
-                {serverSummary.online > 0 ? `${serverSummary.avg_mem.toFixed(1)}%` : '—'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.containers')}</span>
-              <span
-                className={`font-mono font-medium ${
-                  serverSummary.containers_total > serverSummary.containers_running
-                    ? 'text-[var(--pg-warn)]'
-                    : 'text-[var(--pg-text)]'
-                }`}
-              >
-                {serverSummary.containers_total > 0
-                  ? t('overview.layer.ctRunning', {
-                      run: serverSummary.containers_running,
-                      total: serverSummary.containers_total,
-                    })
-                  : '—'}
-              </span>
-            </div>
-          </div>
-        </button>
-
-        {/* Service Layer */}
-        <button
-          type="button"
-          onClick={() => onNavigateTab('monitors')}
-          className="pg-card pg-card-hover rounded-2xl p-4 sm:p-5 text-left flex flex-col justify-between gap-4 group"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] flex items-center justify-center shrink-0">
-                <Globe className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.layer.service')}</div>
-                <div className="text-[11px] text-[var(--pg-text-muted)] tabular-nums">
-                  {monitorSummary.paused === monitorSummary.total && monitorSummary.total > 0
-                    ? t('overview.layer.pausedNote', { n: monitorSummary.paused })
-                    : `${monitorSummary.up}/${monitorSummary.total} ${t('status.up')}`}
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text)] transition-colors" />
-          </div>
-
-          <div className="space-y-2 text-xs tabular-nums">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.uptime24h')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)]">
-                {monitorSummary.total > 0 && monitorSummary.paused < monitorSummary.total
-                  ? `${monitorSummary.uptime_24h.toFixed(2)}%`
-                  : '—'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.avgLatency')}</span>
-              <span className="font-mono font-medium text-[var(--pg-text)]">
-                {monitorSummary.avg_latency_ms > 0 ? `${Math.round(monitorSummary.avg_latency_ms)} ms` : '—'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--pg-text-muted)]">{t('overview.layer.nearestTls')}</span>
-              <span
-                className={`font-mono font-medium ${
-                  nearestTlsDays !== null && nearestTlsDays <= 14
-                    ? 'text-[var(--pg-warn)]'
-                    : 'text-[var(--pg-text)]'
-                }`}
-              >
-                {nearestTlsDays !== null ? t('overview.layer.tlsDays', { days: nearestTlsDays }) : '—'}
-              </span>
-            </div>
-          </div>
-        </button>
+                </span>
+              ))}
+            </span>
+          </button>
+        ))}
       </section>
 
-      {/* ⑤ 24-Hour Status Timeline + Recent Events */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* 24h Correlated Status Timeline */}
-        <div className="lg:col-span-7 pg-card rounded-2xl p-4 sm:p-5 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.timeline.title')}</h2>
-              <p className="text-[11.5px] text-[var(--pg-text-muted)] mt-0.5">{t('overview.timeline.subtitle')}</p>
-            </div>
-          </div>
+      {/* ⑥ 24-Hour Status Timeline — flat on canvas, hairline-separated rows */}
+      <section className="min-w-0">
+        <div className="mb-3">
+          <h2 className="text-base leading-6 font-medium text-[var(--pg-text)]">{t('overview.timeline.title')}</h2>
+          <p className="text-xs leading-4 text-[var(--pg-text-muted)] mt-0.5">{t('overview.timeline.subtitle')}</p>
+        </div>
 
-          {timelineRows.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[var(--pg-text-muted)]">
-              {t('overview.timeline.empty')}
-            </div>
-          ) : (
-            <div className="space-y-3">
+        {timelineRows.length === 0 ? (
+          <div className="py-10 text-center text-xs text-[var(--pg-text-muted)]">
+            {t('overview.timeline.empty')}
+          </div>
+        ) : (
+          <>
+            <div className="divide-y divide-[var(--pg-border-subtle)]">
               {timelineRows.map((row) => (
-                <div key={`${row.kind}-${row.id}`} className="space-y-1.5">
+                <div key={`${row.kind}-${row.id}`} className="py-3 space-y-2">
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <button
                       type="button"
                       onClick={row.onClick}
-                      className="flex items-center gap-2 min-w-0 text-[var(--pg-text)] hover:text-[var(--pg-accent)] transition-colors duration-150 font-medium"
+                      className="flex items-center gap-2 min-w-0 text-[var(--pg-text)] hover:text-[var(--pg-accent)] transition-colors duration-150 font-medium outline-none rounded-[4px] focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
                     >
                       {row.kind === 'network' ? (
                         <Router className="w-3.5 h-3.5 text-[var(--pg-text-muted)] shrink-0" />
@@ -994,83 +1443,29 @@ export function OverviewPage({
                   </div>
                 </div>
               ))}
-
-              {/* Time scale axis */}
-              <div className="pt-1 flex items-center justify-between text-[10.5px] font-mono text-[var(--pg-text-muted)] tabular-nums">
-                <span>-24h</span>
-                <span>-18h</span>
-                <span>-12h</span>
-                <span>-6h</span>
-                <span>{t('overview.timeline.now')}</span>
-              </div>
             </div>
-          )}
-        </div>
 
-        {/* Recent Events */}
-        <div className="lg:col-span-5 pg-card rounded-2xl overflow-hidden flex flex-col min-w-0">
-          <div className="px-5 py-3.5 border-b border-[var(--pg-border-subtle)] flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[var(--pg-text)]">{t('overview.recent.title')}</h2>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('incidents')}
-              className="text-xs text-[var(--pg-accent)] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              {t('overview.recent.viewAll')} <ArrowRight className="w-3 h-3" />
-            </button>
-          </div>
-
-          {latestSix.length === 0 ? (
-            <div className="flex-1 px-5 py-10 text-center text-xs text-[var(--pg-text-muted)] flex items-center justify-center">
-              {t('overview.recent.empty')}
+            {/* Time scale axis */}
+            <div className="pt-2 flex items-center justify-between text-[10.5px] font-mono text-[var(--pg-text-muted)] tabular-nums">
+              <span>-24h</span>
+              <span>-18h</span>
+              <span>-12h</span>
+              <span>-6h</span>
+              <span>{t('overview.timeline.now')}</span>
             </div>
-          ) : (
-            <div className="divide-y divide-[var(--pg-border-subtle)]">
-              {latestSix.map((inc) => {
-                const isNet = inc.entity_type === 'host' && networkDeviceIds.has(inc.entity_id);
-                const loc = localizeIncidentText(inc, locale, isNet);
-                const isResolved = inc.status === 'resolved';
-                return (
-                  <button
-                    key={inc.id}
-                    type="button"
-                    onClick={() => onSelectIncident(inc.id)}
-                    className="w-full px-4 py-2.5 text-left hover:bg-[var(--pg-surface-hover)] flex items-start gap-2.5 transition-colors duration-150"
-                  >
-                    <span
-                      className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${
-                        isResolved
-                          ? 'bg-[var(--pg-ok-solid)]/65'
-                          : inc.severity === 'critical'
-                            ? 'bg-[var(--pg-danger-solid)]'
-                            : 'bg-[var(--pg-warn-solid)]'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={`text-xs truncate leading-snug ${
-                          isResolved ? 'text-[var(--pg-text-secondary)]' : 'font-medium text-[var(--pg-text)]'
-                        }`}
-                      >
-                        {loc.title}
-                      </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--pg-text-muted)] tabular-nums">
-                        <span className="truncate">
-                          {entityTypeLabel(isNet ? 'network' : inc.entity_type)} · {inc.entity_name}
-                        </span>
-                        <span className="shrink-0 whitespace-nowrap">
-                          {isResolved && inc.mttr_sec !== undefined ? `${formatDurationSec(inc.mttr_sec)} · ` : ''}
-                          {formatRelativeTime(inc.triggered_at)}
-                        </span>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+          </>
+        )}
       </section>
     </div>
+  );
+}
+
+function SeriesDots({ colors, active }: { colors: string[]; active: boolean }) {
+  return (
+    <span className={`inline-flex items-center gap-1 ${active ? '' : 'opacity-55'}`}>
+      {colors.map((c) => (
+        <span key={c} className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: c }} />
+      ))}
+    </span>
   );
 }

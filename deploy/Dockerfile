@@ -9,7 +9,7 @@ RUN npm run build
 # Stage 2: Build pure-Go pulsegrid-server with go:embed frontend
 FROM golang:1.23-alpine AS go-builder
 WORKDIR /src
-ARG VERSION=v1.1.0
+ARG VERSION=v1.1.1
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .

@@ -1,8 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
-  ChevronDown,
   ChevronRight,
   ChevronsUpDown,
   FileBarChart2,
@@ -14,15 +13,20 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
+  RefreshCw,
   Router,
+  Search,
   Server,
   Settings,
   Sun,
 } from 'lucide-react';
+import { formatDurationSec } from '../api/client';
 import { useI18n } from '../i18n';
+import type { MotionMode } from '../pages/LoginPage';
 import type { User } from '../types/monitor';
 import { SettingsModal } from './SettingsModal';
+import { TelemetryFieldCanvas } from './TelemetryFieldCanvas';
+import { Button, IconButton, useViewportTier } from './ui';
 
 export type NavTab = 'overview' | 'hosts' | 'network' | 'monitors' | 'logs' | 'incidents';
 
@@ -36,19 +40,6 @@ export interface BreadcrumbItem {
   label: string;
   onClick?: () => void;
 }
-
-export interface AddMenuItem {
-  id: string;
-  label: string;
-  desc: string;
-  icon: 'host' | 'network' | 'monitor';
-  onClick: () => void;
-}
-
-export type PrimaryAction =
-  | null
-  | { type: 'single'; label: string; onClick: () => void }
-  | { type: 'menu'; label: string; items: AddMenuItem[] };
 
 interface LayoutProps {
   user: User;
@@ -65,12 +56,17 @@ interface LayoutProps {
   criticalIncidentsCount: number;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  motionMode: MotionMode;
+  onChangeMotionMode: (next: MotionMode) => void;
+  routeTransitionKey: string;
   sseConnected: boolean;
+  lastSyncedAt: number | null;
+  syncing?: boolean;
+  onForceSync: () => void;
   breadcrumbs: BreadcrumbItem[];
   onExportReport: () => void;
-  primaryAction: PrimaryAction;
+  onOpenCommandPalette: () => void;
   onLogout: () => void;
-  hero?: { title: string; subtitle: string } | null;
   children: React.ReactNode;
 }
 
@@ -80,12 +76,6 @@ function isEditableTarget(el: EventTarget | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
-}
-
-function AddItemIcon({ kind }: { kind: AddMenuItem['icon'] }) {
-  if (kind === 'network') return <Router className="w-4 h-4 text-[var(--pg-accent)] shrink-0" />;
-  if (kind === 'monitor') return <Globe className="w-4 h-4 text-[var(--pg-accent)] shrink-0" />;
-  return <Server className="w-4 h-4 text-[var(--pg-accent)] shrink-0" />;
 }
 
 export function Layout({
@@ -99,20 +89,28 @@ export function Layout({
   criticalIncidentsCount,
   theme,
   onToggleTheme,
+  motionMode,
+  onChangeMotionMode,
+  routeTransitionKey,
   sseConnected,
+  lastSyncedAt,
+  syncing = false,
+  onForceSync,
   breadcrumbs,
   onExportReport,
-  primaryAction,
+  onOpenCommandPalette,
   onLogout,
-  hero,
   children,
 }: LayoutProps) {
   const { t, locale, setLocale } = useI18n();
+  const { isMobile, isCompact } = useViewportTier();
   const [showSettings, setShowSettings] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
+  const [compactDrawerOpen, setCompactDrawerOpen] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [desktopCollapsed, setDesktopCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
     } catch {
@@ -120,11 +118,41 @@ export function Layout({
     }
   });
 
+  // Effective sidebar collapsed state:
+  // - desktop (>=1180px): respects user's saved collapsed toggle
+  // - compact (768..1179px): auto-collapses to 60px rail unless overlay drawer is opened
+  const collapsed = isCompact ? !compactDrawerOpen : desktopCollapsed;
+
+  useEffect(() => {
+    if (!isCompact) {
+      setCompactDrawerOpen(false);
+    }
+  }, [isCompact]);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const isMac =
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
   const toggleCollapsed = useCallback(() => {
-    setCollapsed((prev) => {
+    if (isCompact) {
+      setCompactDrawerOpen((v) => !v);
+      return;
+    }
+    setDesktopCollapsed((prev) => {
       const next = !prev;
       try {
         localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
@@ -133,11 +161,65 @@ export function Layout({
       }
       return next;
     });
-  }, []);
+  }, [isCompact]);
 
   const userMenuRef = useRef<HTMLDivElement>(null);
   const mobileMenuRef = useRef<HTMLDivElement>(null);
-  const addMenuRef = useRef<HTMLDivElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const navBtnRefs = useRef<Map<NavTab, HTMLButtonElement>>(new Map());
+  const [navPill, setNavPill] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+    ready: boolean;
+    animate: boolean;
+  }>({ top: 0, left: 0, width: 0, height: 0, ready: false, animate: false });
+
+  const measureNavPill = useCallback(
+    (allowAnimate: boolean) => {
+      const btn = navBtnRefs.current.get(activeTab);
+      if (!btn) return;
+      const top = btn.offsetTop;
+      const left = btn.offsetLeft;
+      const width = btn.offsetWidth;
+      const height = btn.offsetHeight;
+      setNavPill((prev) => {
+        if (
+          prev.ready &&
+          prev.top === top &&
+          prev.left === left &&
+          prev.width === width &&
+          prev.height === height
+        ) {
+          return allowAnimate && !prev.animate ? { ...prev, animate: true } : prev;
+        }
+        return {
+          top,
+          left,
+          width,
+          height,
+          ready: width > 0 && height > 0,
+          animate: prev.ready && allowAnimate,
+        };
+      });
+    },
+    [activeTab],
+  );
+
+  useLayoutEffect(() => {
+    if (!isMobile) {
+      measureNavPill(true);
+    }
+  }, [measureNavPill, showLogsTab, isMobile]);
+
+  useLayoutEffect(() => {
+    const el = navRef.current;
+    if (!el || isMobile || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureNavPill(false));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [measureNavPill, collapsed, isMobile]);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
@@ -148,27 +230,25 @@ export function Layout({
       if (mobileMenuOpen && mobileMenuRef.current && !mobileMenuRef.current.contains(target)) {
         setMobileMenuOpen(false);
       }
-      if (addMenuOpen && addMenuRef.current && !addMenuRef.current.contains(target)) {
-        setAddMenuOpen(false);
-      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setUserMenuOpen(false);
         setMobileMenuOpen(false);
-        setAddMenuOpen(false);
+        setCompactDrawerOpen(false);
         return;
       }
-      // Cloudflare-style Ctrl+B / Cmd+B sidebar collapse toggle
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.key.toLowerCase() === 'b' &&
-        !isEditableTarget(e.target)
-      ) {
-        e.preventDefault();
-        toggleCollapsed();
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'k') {
+          e.preventDefault();
+          onOpenCommandPalette();
+          return;
+        }
+        if (key === 'b' && !isEditableTarget(e.target)) {
+          e.preventDefault();
+          toggleCollapsed();
+        }
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -177,26 +257,64 @@ export function Layout({
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [userMenuOpen, mobileMenuOpen, addMenuOpen, toggleCollapsed]);
+  }, [userMenuOpen, mobileMenuOpen, toggleCollapsed, onOpenCommandPalette]);
 
   type NavItemDef = {
     id: NavTab;
     label: string;
+    shortLabel: string;
     icon: React.ComponentType<{ className?: string }>;
     count?: NavCategoryCount;
     alertCount?: number;
   };
 
+  const overviewItem: NavItemDef = {
+    id: 'overview',
+    label: t('nav.overview'),
+    shortLabel: t('nav.short.overview'),
+    icon: LayoutDashboard,
+  };
+
   const monitoringItems: NavItemDef[] = [
-    { id: 'hosts', label: t('nav.hosts'), icon: Server, count: navCounts.hosts },
-    { id: 'network', label: t('nav.network'), icon: Router, count: navCounts.network },
-    { id: 'monitors', label: t('nav.monitors'), icon: Globe, count: navCounts.monitors },
-    ...(showLogsTab ? [{ id: 'logs' as NavTab, label: t('nav.logs'), icon: FileText }] : []),
+    { id: 'hosts', label: t('nav.hosts'), shortLabel: t('nav.short.hosts'), icon: Server, count: navCounts.hosts },
+    { id: 'network', label: t('nav.network'), shortLabel: t('nav.short.network'), icon: Router, count: navCounts.network },
+    { id: 'monitors', label: t('nav.monitors'), shortLabel: t('nav.short.monitors'), icon: Globe, count: navCounts.monitors },
+    ...(showLogsTab
+      ? [{ id: 'logs' as NavTab, label: t('nav.logs'), shortLabel: t('nav.short.logs'), icon: FileText }]
+      : []),
   ];
 
   const alertingItems: NavItemDef[] = [
-    { id: 'incidents', label: t('nav.incidents'), icon: Bell, alertCount: activeIncidentsCount },
+    {
+      id: 'incidents',
+      label: t('nav.incidents'),
+      shortLabel: t('nav.short.incidents'),
+      icon: Bell,
+      alertCount: activeIncidentsCount,
+    },
   ];
+
+  const mobileDockItems: NavItemDef[] = [overviewItem, ...monitoringItems, ...alertingItems];
+
+  const handleNavClick = (id: NavTab) => {
+    onSelectTab(id);
+    if (isCompact) {
+      setCompactDrawerOpen(false);
+    }
+  };
+
+  const getItemDotTone = (item: NavItemDef): string | null => {
+    const count = item.count;
+    const hasProblem = Boolean(count && count.problem > 0);
+    const hasAlerts = item.alertCount !== undefined && item.alertCount > 0;
+    if (hasAlerts) {
+      return criticalIncidentsCount > 0 ? 'bg-[var(--pg-danger-solid)]' : 'bg-[var(--pg-warn-solid)]';
+    }
+    if (hasProblem) {
+      return count?.critical ? 'bg-[var(--pg-danger-solid)]' : 'bg-[var(--pg-warn-solid)]';
+    }
+    return null;
+  };
 
   const renderNavButton = (item: NavItemDef) => {
     const Icon = item.icon;
@@ -204,50 +322,46 @@ export function Layout({
     const count = item.count;
     const hasProblem = Boolean(count && count.problem > 0);
     const hasAlerts = item.alertCount !== undefined && item.alertCount > 0;
-    const dotTone = hasAlerts
-      ? criticalIncidentsCount > 0
-        ? 'bg-[var(--pg-danger-solid)]'
-        : 'bg-[var(--pg-warn-solid)]'
-      : hasProblem
-        ? count?.critical
-          ? 'bg-[var(--pg-danger-solid)]'
-          : 'bg-[var(--pg-warn-solid)]'
-        : null;
+    const dotTone = getItemDotTone(item);
 
     return (
       <button
         key={item.id}
+        ref={(node) => {
+          if (node) navBtnRefs.current.set(item.id, node);
+          else navBtnRefs.current.delete(item.id);
+        }}
         type="button"
         aria-label={item.label}
         onClick={(e) => {
           e.currentTarget.blur();
-          onSelectTab(item.id);
+          handleNavClick(item.id);
         }}
-        className={`group relative flex items-center px-[11px] py-2 rounded-[10px] border text-[13px] whitespace-nowrap transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-accent)] ${
+        className={`pg-tactile-subtle group relative z-10 flex items-center h-8 px-3 rounded-[6px] border text-sm whitespace-nowrap select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] ${
           active
-            ? 'border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text)] font-medium shadow-xs'
-            : 'border-transparent text-[var(--pg-text-secondary)] font-normal hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)]'
+            ? `${
+                navPill.ready ? 'border-transparent bg-transparent' : 'border-transparent bg-[var(--pg-nav-active)]'
+              } text-[var(--pg-text)] font-medium`
+            : 'border-transparent text-[var(--pg-text-muted)] font-normal hover:text-[var(--pg-text)] hover:bg-[var(--pg-nav-hover)]'
         }`}
       >
-        {/* Fixed-rail icon (stays at exact same X offset during collapse/expand) */}
         <Icon
-          className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
-            active ? 'text-[var(--pg-accent)]' : 'text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text-secondary)]'
+          className={`w-4 h-4 shrink-0 ${
+            active ? 'text-[var(--pg-text)]' : 'text-[var(--pg-text-muted)] group-hover:text-[var(--pg-text-secondary)]'
           }`}
         />
 
-        {/* Label + right count smoothly collapse without shifting icon */}
         <span
           className={`flex items-center justify-between gap-2 overflow-hidden transition-all duration-200 ease-out motion-reduce:transition-none ${
             collapsed
-              ? 'ml-2.5 lg:ml-0 lg:w-0 lg:flex-none lg:opacity-0 lg:pointer-events-none'
+              ? 'ml-0 w-0 flex-none opacity-0 pointer-events-none'
               : 'ml-2.5 flex-1 min-w-0 opacity-100'
           }`}
         >
           <span className="truncate">{item.label}</span>
           {count && count.total > 0 && (
             <span
-              className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-md leading-none shrink-0 ${
+              className={`text-[11px] tabular-nums px-1.5 py-0.5 rounded leading-none shrink-0 ${
                 hasProblem
                   ? count.critical
                     ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] font-semibold'
@@ -271,24 +385,22 @@ export function Layout({
           )}
         </span>
 
-        {/* Collapsed status dot when alerts/problems exist */}
         {collapsed && dotTone && (
           <span
             aria-hidden="true"
-            className={`hidden lg:block absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-2 ring-[var(--pg-sidebar)] ${dotTone}`}
+            className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-2 ring-[var(--pg-sidebar)] ${dotTone}`}
           />
         )}
 
-        {/* Cloudflare-style floating right tooltip when collapsed */}
         {collapsed && (
           <span
             role="tooltip"
-            className="hidden lg:inline-flex pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
+            className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-[6px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap inline-flex items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
           >
             <span>{item.label}</span>
             {count && count.total > 0 && (
               <span
-                className={`text-[10.5px] font-mono tabular-nums px-1.5 py-0.5 rounded leading-none ${
+                className={`text-[10.5px] font-mono tabular-nums px-1.5 py-0.5 rounded-full leading-none ${
                   hasProblem
                     ? count.critical
                       ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)]'
@@ -319,7 +431,7 @@ export function Layout({
   const renderUserMenuPanel = (closeMenu: () => void, align: 'up' | 'down' | 'right') => (
     <div
       role="menu"
-      className={`absolute z-50 rounded-xl border border-[var(--pg-border)] bg-[var(--pg-surface)] p-1.5 shadow-xl min-w-[216px] ${
+      className={`pg-pop-enter absolute z-50 rounded-xl border border-[var(--pg-border)] bg-[var(--pg-surface)] p-1.5 shadow-xl min-w-[216px] ${
         align === 'up'
           ? 'bottom-full left-0 right-0 mb-2'
           : align === 'right'
@@ -339,7 +451,7 @@ export function Layout({
           closeMenu();
           setShowSettings(true);
         }}
-        className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-2.5 transition-colors duration-150"
+        className="pg-tactile-subtle w-full px-2.5 py-1.5 rounded-[6px] text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-2.5"
       >
         <Settings className="w-3.5 h-3.5 text-[var(--pg-text-muted)]" />
         <span>{t('layout.settings')}</span>
@@ -350,10 +462,8 @@ export function Layout({
       <button
         type="button"
         role="menuitem"
-        onClick={() => {
-          onToggleTheme();
-        }}
-        className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center justify-between gap-2 transition-colors duration-150"
+        onClick={() => onToggleTheme()}
+        className="pg-tactile-subtle w-full px-2.5 py-1.5 rounded-[6px] text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center justify-between gap-2"
       >
         <span className="flex items-center gap-2.5">
           {theme === 'dark' ? (
@@ -371,10 +481,8 @@ export function Layout({
       <button
         type="button"
         role="menuitem"
-        onClick={() => {
-          setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN');
-        }}
-        className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center justify-between gap-2 transition-colors duration-150"
+        onClick={() => setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}
+        className="pg-tactile-subtle w-full px-2.5 py-1.5 rounded-[6px] text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center justify-between gap-2"
       >
         <span className="flex items-center gap-2.5">
           <Languages className="w-3.5 h-3.5 text-[var(--pg-text-muted)]" />
@@ -394,7 +502,7 @@ export function Layout({
           closeMenu();
           onLogout();
         }}
-        className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-danger)] hover:bg-[var(--pg-danger-soft)] flex items-center gap-2.5 transition-colors duration-150"
+        className="pg-tactile-subtle w-full px-2.5 py-1.5 rounded-[6px] text-xs text-[var(--pg-text-secondary)] hover:text-[var(--pg-danger)] hover:bg-[var(--pg-danger-soft)] flex items-center gap-2.5"
       >
         <LogOut className="w-3.5 h-3.5" />
         <span>{t('layout.signOut')}</span>
@@ -404,36 +512,64 @@ export function Layout({
 
   const userInitial = (user.username || 'A').slice(0, 1).toUpperCase();
   const collapseLabel = collapsed ? t('layout.expandSidebar') : t('layout.collapseSidebar');
-  const shortcutKey = isMac ? '⌘ B' : 'Ctrl B';
+  const shortcutB = isMac ? '⌘ B' : 'Ctrl B';
+  const shortcutK = isMac ? '⌘ K' : 'Ctrl K';
+  const showConsoleParticles = motionMode === 'full' && !reducedMotion && !showSettings;
+
+  // Live freshness calculation
+  const syncAgeSec = lastSyncedAt ? Math.max(0, nowSec - lastSyncedAt) : 0;
+  const isStale = !sseConnected || (lastSyncedAt !== null && syncAgeSec >= 25);
+  const syncAgeText =
+    lastSyncedAt === null || syncAgeSec < 6
+      ? t('layout.syncedJustNow')
+      : t('layout.syncedAgo', { age: formatDurationSec(syncAgeSec) });
+  const freshnessTooltip = `${sseConnected ? t('layout.stream') : t('layout.polling')} · ${syncAgeText} (${t('layout.syncNow')})`;
+
+  const lastCrumb = breadcrumbs[breadcrumbs.length - 1];
+  const parentCrumb = breadcrumbs.length > 1 ? breadcrumbs[breadcrumbs.length - 2] : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-[var(--pg-canvas)] text-[var(--pg-text)]">
-      {/* Collapsible Sidebar (Cloudflare-style smooth icon rail on desktop) */}
+    <div className="min-h-screen flex flex-col md:flex-row bg-[var(--pg-canvas)] text-[var(--pg-text)]">
+      {/* Compact-tier spacer so floating expanded drawer never squishes main charts/tables */}
+      {isCompact && compactDrawerOpen && (
+        <>
+          <div className="hidden md:block w-[60px] shrink-0" aria-hidden="true" />
+          <div
+            aria-hidden="true"
+            onClick={() => setCompactDrawerOpen(false)}
+            className="hidden md:block fixed inset-0 z-30 bg-[var(--pg-scrim)]/60 backdrop-blur-[1px]"
+          />
+        </>
+      )}
+
+      {/* Tablet / Split-Screen (768..1179px) & Desktop (>=1180px) Left Sidebar */}
       <aside
-        className={`w-full shrink-0 lg:sticky lg:top-0 lg:h-screen z-30 border-b lg:border-b-0 lg:border-r border-[var(--pg-border)] bg-[var(--pg-sidebar)] flex flex-col lg:transition-[width] lg:duration-200 lg:ease-out motion-reduce:transition-none ${
-          collapsed ? 'lg:w-[60px]' : 'lg:w-56'
+        className={`hidden md:flex shrink-0 border-r border-[var(--pg-border)] bg-[var(--pg-sidebar)] flex-col transition-[width] duration-200 ease-out motion-reduce:transition-none ${
+          isCompact && compactDrawerOpen
+            ? 'fixed inset-y-0 left-0 z-40 w-[216px] shadow-2xl'
+            : `sticky top-0 h-screen z-30 ${collapsed ? 'w-[60px]' : 'w-[216px]'}`
         }`}
       >
-        {/* Brand Header (logo tile fixed at 16px X-offset in both expanded & collapsed states) */}
-        <div className="h-14 shrink-0 px-2.5 flex items-center justify-between border-b border-[var(--pg-border-subtle)]">
+        {/* Brand Header */}
+        <div className="h-14 shrink-0 px-3 flex items-center justify-between border-b border-[var(--pg-border-subtle)]">
           <button
             type="button"
             aria-label="PulseGrid"
             onClick={(e) => {
               e.currentTarget.blur();
-              onSelectTab('overview');
+              handleNavClick('overview');
             }}
-            className="group relative flex items-center px-1.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-accent)] rounded-lg min-w-0"
+            className="pg-tactile-subtle group relative flex items-center px-1.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] rounded-[6px] min-w-0"
           >
-            <div className="w-7 h-7 rounded-lg bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] flex items-center justify-center text-[var(--pg-accent)] shrink-0 transition-colors duration-150">
+            <div className="w-7 h-7 rounded-[6px] bg-[var(--pg-accent)] flex items-center justify-center text-[var(--pg-accent-fg)] shrink-0">
               <Activity className="w-4 h-4" />
             </div>
             <div
               className={`overflow-hidden whitespace-nowrap transition-all duration-200 ease-out motion-reduce:transition-none ${
-                collapsed ? 'ml-2.5 lg:ml-0 lg:w-0 lg:opacity-0' : 'ml-2.5 opacity-100'
+                collapsed ? 'ml-0 w-0 opacity-0' : 'ml-2.5 opacity-100'
               }`}
             >
-              <div className="text-[13.5px] font-semibold tracking-tight leading-none text-[var(--pg-text)]">
+              <div className="text-[15px] font-semibold tracking-[-0.02em] leading-none text-[var(--pg-text)]">
                 PulseGrid
               </div>
               <div className="text-[10px] text-[var(--pg-text-muted)] font-mono mt-1 tabular-nums">
@@ -443,84 +579,96 @@ export function Layout({
             {collapsed && (
               <span
                 role="tooltip"
-                className="hidden lg:inline-flex pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
+                className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-[6px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap inline-flex items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
               >
                 <span>PulseGrid</span>
                 <span className="text-[10px] font-mono text-[var(--pg-text-muted)]">{version}</span>
               </span>
             )}
           </button>
-
-          {/* Mobile compact header controls */}
-          <div className="flex items-center gap-1 lg:hidden">
-            <button
-              type="button"
-              onClick={() => onSelectTab('incidents')}
-              title={t('layout.openIncidents')}
-              className="relative p-2 rounded-lg text-[var(--pg-text-secondary)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
-            >
-              <Bell className="w-4 h-4" />
-              {activeIncidentsCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--pg-danger-solid)]" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onExportReport}
-              title={t('layout.exportReport')}
-              className="p-2 rounded-lg text-[var(--pg-text-secondary)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
-            >
-              <FileBarChart2 className="w-4 h-4" />
-            </button>
-            <div className="relative" ref={mobileMenuRef}>
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen((v) => !v)}
-                title={t('layout.accountMenu')}
-                className="w-8 h-8 rounded-lg bg-[var(--pg-surface-elevated)] border border-[var(--pg-border)] text-xs font-semibold text-[var(--pg-text)] flex items-center justify-center"
-              >
-                {userInitial}
-              </button>
-              {mobileMenuOpen && renderUserMenuPanel(() => setMobileMenuOpen(false), 'down')}
-            </div>
-            {primaryAction && primaryAction.type === 'single' && (
-              <button
-                type="button"
-                onClick={primaryAction.onClick}
-                className="pg-btn-primary px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" /> {t('layout.add')}
-              </button>
-            )}
-          </div>
         </div>
 
-        {/* Grouped Navigation (overflow-visible on desktop so collapsed tooltips never clip) */}
-        <nav className="px-2.5 py-3 flex lg:flex-col gap-1 overflow-x-auto lg:overflow-visible lg:flex-1">
-          {renderNavButton({ id: 'overview', label: t('nav.overview'), icon: LayoutDashboard })}
+        {/* Cloudflare-style Quick Search trigger (Ctrl+K) */}
+        <div className="px-3 pt-3 pb-1">
+          <button
+            type="button"
+            aria-label={t('cmd.quickSearch')}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenCommandPalette();
+            }}
+            className="pg-tactile-subtle group relative w-full h-8 px-2.5 rounded-[6px] border border-[var(--pg-border)] bg-transparent hover:bg-[var(--pg-nav-hover)] hover:border-[var(--pg-border-strong)] text-[13px] text-[var(--pg-text-muted)] hover:text-[var(--pg-text-secondary)] flex items-center outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+          >
+            <Search className="w-4 h-4 shrink-0" />
+            <span
+              className={`flex items-center justify-between gap-2 overflow-hidden whitespace-nowrap transition-all duration-200 ease-out motion-reduce:transition-none ${
+                collapsed ? 'w-0 opacity-0 pointer-events-none' : 'ml-2.5 flex-1 min-w-0 opacity-100'
+              }`}
+            >
+              <span className="truncate">{t('cmd.quickSearch')}</span>
+              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--pg-border-subtle)] bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] leading-none shrink-0">
+                {shortcutK}
+              </kbd>
+            </span>
+            {collapsed && (
+              <span
+                role="tooltip"
+                className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-[6px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap inline-flex items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
+              >
+                <span>{t('cmd.quickSearch')}</span>
+                <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--pg-border-subtle)] bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] leading-none">
+                  {shortcutK}
+                </kbd>
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Grouped Navigation with Gliding Vertical Active Pill */}
+        <nav
+          ref={navRef}
+          className="relative px-2 py-2 flex flex-col gap-0.5 flex-1 overflow-visible"
+        >
+          {navPill.ready && (
+            <span
+              aria-hidden="true"
+              style={{
+                left: `${navPill.left}px`,
+                width: `${navPill.width}px`,
+                height: `${navPill.height}px`,
+                transform: `translate3d(0, ${navPill.top}px, 0)`,
+              }}
+              className={`pointer-events-none absolute top-0 z-0 rounded-[6px] bg-[var(--pg-nav-active)] ${
+                navPill.animate
+                  ? 'transition-[transform,height] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none'
+                  : ''
+              }`}
+            />
+          )}
+
+          {renderNavButton(overviewItem)}
 
           {collapsed ? (
-            <div className="hidden lg:block mx-2 my-2 h-px bg-[var(--pg-border-subtle)]" aria-hidden="true" />
+            <div className="mx-2 my-2 h-px bg-[var(--pg-border-subtle)]" aria-hidden="true" />
           ) : (
-            <div className="hidden lg:block px-3 pt-4 pb-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--pg-text-muted)] whitespace-nowrap overflow-hidden">
+            <div className="px-3 pt-4 pb-1 text-xs font-medium text-[var(--pg-text-muted)] whitespace-nowrap overflow-hidden">
               {t('nav.group.monitoring')}
             </div>
           )}
           {monitoringItems.map(renderNavButton)}
 
           {collapsed ? (
-            <div className="hidden lg:block mx-2 my-2 h-px bg-[var(--pg-border-subtle)]" aria-hidden="true" />
+            <div className="mx-2 my-2 h-px bg-[var(--pg-border-subtle)]" aria-hidden="true" />
           ) : (
-            <div className="hidden lg:block px-3 pt-4 pb-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--pg-text-muted)] whitespace-nowrap overflow-hidden">
+            <div className="px-3 pt-4 pb-1 text-xs font-medium text-[var(--pg-text-muted)] whitespace-nowrap overflow-hidden">
               {t('nav.group.alerting')}
             </div>
           )}
           {alertingItems.map(renderNavButton)}
         </nav>
 
-        {/* Bottom Area: User Menu + Cloudflare-style Collapse/Expand Toggle (Desktop) */}
-        <div className="hidden lg:flex lg:flex-col shrink-0 p-2.5 gap-1 border-t border-[var(--pg-border-subtle)]">
-          {/* User & Preferences Menu */}
+        {/* Bottom Area: User Menu + Collapse/Expand Toggle */}
+        <div className="flex flex-col shrink-0 p-2 gap-0.5 border-t border-[var(--pg-border-subtle)]">
           <div className="relative" ref={userMenuRef}>
             {userMenuOpen && renderUserMenuPanel(() => setUserMenuOpen(false), collapsed ? 'right' : 'up')}
             <button
@@ -529,13 +677,13 @@ export function Layout({
               aria-expanded={userMenuOpen}
               aria-haspopup="menu"
               aria-label={t('layout.accountMenu')}
-              className={`group relative w-full px-[5px] py-1.5 rounded-[10px] border flex items-center text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-accent)] ${
+              className={`pg-tactile-subtle group relative w-full px-[5px] py-1.5 rounded-[6px] border flex items-center text-left select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] ${
                 userMenuOpen
                   ? 'border-[var(--pg-border)] bg-[var(--pg-surface)]'
                   : 'border-transparent hover:bg-[var(--pg-surface-hover)]'
               }`}
             >
-              <span className="w-7 h-7 rounded-lg bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] text-[var(--pg-accent)] text-xs font-semibold flex items-center justify-center shrink-0">
+              <span className="w-7 h-7 rounded-[6px] bg-[var(--pg-accent)] text-[var(--pg-accent-fg)] text-xs font-semibold flex items-center justify-center shrink-0">
                 {userInitial}
               </span>
               <span
@@ -544,10 +692,10 @@ export function Layout({
                 }`}
               >
                 <span className="min-w-0">
-                  <span className="block text-xs font-medium text-[var(--pg-text)] truncate leading-tight">
+                  <span className="block text-[13px] font-medium text-[var(--pg-text)] truncate leading-tight">
                     {user.username}
                   </span>
-                  <span className="block text-[10.5px] text-[var(--pg-text-muted)] truncate leading-tight mt-0.5">
+                  <span className="block text-[11px] text-[var(--pg-text-muted)] truncate leading-tight mt-0.5">
                     {t('layout.settings')} · {theme === 'dark' ? t('layout.dark') : t('layout.light')}
                   </span>
                 </span>
@@ -557,7 +705,7 @@ export function Layout({
               {collapsed && !userMenuOpen && (
                 <span
                   role="tooltip"
-                  className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
+                  className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-[6px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
                 >
                   {user.username} · {t('layout.settings')}
                 </span>
@@ -565,7 +713,6 @@ export function Layout({
             </button>
           </div>
 
-          {/* Cloudflare-style Sidebar Collapse / Expand Toggle with Ctrl+B Shortcut */}
           <button
             type="button"
             onClick={(e) => {
@@ -574,7 +721,7 @@ export function Layout({
             }}
             aria-label={collapseLabel}
             aria-expanded={!collapsed}
-            className="group relative w-full px-[11px] py-2 rounded-[10px] border border-transparent text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center text-xs transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-accent)]"
+            className="pg-tactile-subtle group relative w-full h-8 px-3 rounded-[6px] border border-transparent text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-nav-hover)] flex items-center text-sm select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
           >
             {collapsed ? (
               <PanelLeftOpen className="w-4 h-4 shrink-0" />
@@ -589,19 +736,18 @@ export function Layout({
             >
               <span className="truncate">{t('layout.collapseSidebar')}</span>
               <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--pg-border-subtle)] bg-[var(--pg-surface)] text-[var(--pg-text-muted)] leading-none shrink-0">
-                {shortcutKey}
+                {shortcutB}
               </kbd>
             </span>
 
-            {/* Floating tooltip with Ctrl B shortcut (shown on hover when collapsed) */}
             {collapsed && (
               <span
                 role="tooltip"
-                className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap inline-flex items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
+                className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-50 px-2.5 py-1.5 rounded-[6px] border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text)] shadow-lg whitespace-nowrap inline-flex items-center gap-2 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0 transition-all duration-150 motion-reduce:transition-none"
               >
                 <span>{t('layout.expandSidebar')}</span>
                 <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--pg-border-subtle)] bg-[var(--pg-surface-elevated)] text-[var(--pg-text-muted)] leading-none">
-                  {shortcutKey}
+                  {shortcutB}
                 </kbd>
               </span>
             )}
@@ -609,12 +755,104 @@ export function Layout({
         </div>
       </aside>
 
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Desktop Top Header: Breadcrumb on left, Status + Global Actions on right */}
-        <header className="hidden lg:flex h-14 px-7 items-center justify-between gap-4 border-b border-[var(--pg-border)] bg-[var(--pg-sidebar)]/85 backdrop-blur-md sticky top-0 z-20">
-          {/* Breadcrumbs */}
-          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs min-w-0">
+      {/* Mobile (<768px) Sticky Top Bar */}
+      <header className="md:hidden sticky top-0 z-30 h-[52px] px-3.5 border-b border-[var(--pg-border)] bg-[var(--pg-sidebar)]/88 backdrop-blur-md flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            aria-label="PulseGrid"
+            onClick={() => onSelectTab('overview')}
+            className="pg-tactile w-7 h-7 rounded-[6px] bg-[var(--pg-accent)] flex items-center justify-center text-[var(--pg-accent-fg)] shrink-0"
+          >
+            <Activity className="w-4 h-4" />
+          </button>
+          <div className="flex items-center gap-1 min-w-0 text-xs">
+            {parentCrumb?.onClick ? (
+              <>
+                <button
+                  type="button"
+                  onClick={parentCrumb.onClick}
+                  className="text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] truncate max-w-[84px]"
+                >
+                  {parentCrumb.label}
+                </button>
+                <ChevronRight className="w-3 h-3 text-[var(--pg-text-muted)] shrink-0 opacity-65" />
+              </>
+            ) : null}
+            <span className="font-semibold text-[var(--pg-text)] truncate">
+              {lastCrumb?.label || 'PulseGrid'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onForceSync}
+            title={freshnessTooltip}
+            aria-label={freshnessTooltip}
+            className="pg-tactile h-7 px-2 rounded-[6px] border border-[var(--pg-border-subtle)] bg-[var(--pg-surface)] inline-flex items-center gap-1.5 text-[11px] tabular-nums"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                sseConnected ? 'bg-[var(--pg-ok-solid)] pg-breathe' : 'bg-[var(--pg-warn-solid)]'
+              }`}
+            />
+            <RefreshCw className={`w-3 h-3 text-[var(--pg-text-muted)] ${syncing ? 'animate-spin' : ''}`} />
+          </button>
+          <IconButton
+            label={t('cmd.quickSearch')}
+            variant="ghost"
+            size="sm"
+            icon={<Search className="w-4 h-4" />}
+            onClick={onOpenCommandPalette}
+          />
+          <IconButton
+            label={t('layout.exportReport')}
+            variant="ghost"
+            size="sm"
+            icon={<FileBarChart2 className="w-4 h-4" />}
+            onClick={onExportReport}
+          />
+          <div className="relative" ref={mobileMenuRef}>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              aria-label={t('layout.accountMenu')}
+              title={t('layout.accountMenu')}
+              className="pg-tactile w-7 h-7 rounded-[6px] bg-[var(--pg-surface-elevated)] border border-[var(--pg-border)] text-xs font-semibold text-[var(--pg-text)] flex items-center justify-center"
+            >
+              {userInitial}
+            </button>
+            {mobileMenuOpen && renderUserMenuPanel(() => setMobileMenuOpen(false), 'down')}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content with Top-Horizon Ambient Telemetry Field */}
+      <div className="relative flex-1 min-w-0 flex flex-col overflow-x-clip">
+        {/* Console Horizon Ambient Layer */}
+        <div
+          aria-hidden="true"
+          className="pg-console-horizon pointer-events-none absolute inset-x-0 top-0 h-[280px] z-0"
+          style={{
+            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.45) 48%, transparent 100%)',
+            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.45) 48%, transparent 100%)',
+          }}
+        >
+          {showConsoleParticles && (
+            <TelemetryFieldCanvas
+              variant="console"
+              theme={theme}
+              paused={!showConsoleParticles}
+              className="w-full h-full"
+            />
+          )}
+        </div>
+
+        {/* Tablet & Desktop (>=768px) Global Header */}
+        <header className="hidden md:flex h-14 px-4 items-center justify-between gap-4 border-b border-[var(--pg-border)] bg-[var(--pg-canvas)]/88 backdrop-blur-md sticky top-0 z-20">
+          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] min-w-0">
             {breadcrumbs.map((crumb, idx) => {
               const isLast = idx === breadcrumbs.length - 1;
               return (
@@ -624,7 +862,7 @@ export function Layout({
                     <button
                       type="button"
                       onClick={crumb.onClick}
-                      className="text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] transition-colors duration-150 whitespace-nowrap"
+                      className="pg-tactile-subtle text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] whitespace-nowrap rounded px-1 -mx-1"
                     >
                       {crumb.label}
                     </button>
@@ -642,132 +880,125 @@ export function Layout({
             })}
           </nav>
 
-          {/* Right Action Cluster */}
+          {/* Uniform 28px (h-7) Global Utility Controls + Live Freshness */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Live Stream Indicator */}
-            <div
-              title={t('layout.stream')}
-              className="px-2.5 py-1 rounded-lg bg-[var(--pg-surface)] border border-[var(--pg-border-subtle)] flex items-center gap-1.5 text-[11.5px] font-medium whitespace-nowrap"
+            <button
+              type="button"
+              onClick={onForceSync}
+              title={freshnessTooltip}
+              aria-label={freshnessTooltip}
+              className={`pg-tactile h-7 px-2.5 rounded-[6px] bg-[var(--pg-surface)] border inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] ${
+                isStale
+                  ? 'border-[var(--pg-warn-border)] text-[var(--pg-warn)]'
+                  : 'border-[var(--pg-border-subtle)] hover:border-[var(--pg-border-strong)]'
+              }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   sseConnected ? 'bg-[var(--pg-ok-solid)] pg-breathe' : 'bg-[var(--pg-warn-solid)]'
                 }`}
               />
-              <span className={sseConnected ? 'text-[var(--pg-ok)]' : 'text-[var(--pg-warn)]'}>
+              <span className={sseConnected && !isStale ? 'text-[var(--pg-ok)]' : 'text-[var(--pg-warn)]'}>
                 {sseConnected ? t('layout.live') : t('layout.polling')}
               </span>
-            </div>
+              {(isStale || syncing) && (
+                <>
+                  <span className="text-[var(--pg-text-muted)]">·</span>
+                  <span className="text-[11px] font-normal text-[var(--pg-text-secondary)]">{syncAgeText}</span>
+                  <RefreshCw className={`w-3 h-3 text-[var(--pg-text-muted)] ${syncing ? 'animate-spin' : ''}`} />
+                </>
+              )}
+            </button>
 
-            {/* Alert Bell */}
             <button
               type="button"
               onClick={() => onSelectTab('incidents')}
+              aria-label={t('layout.openIncidents')}
               title={t('layout.openIncidents')}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap tabular-nums ${
+              className={`pg-tactile h-7 px-2.5 rounded-[6px] border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)] ${
                 activeIncidentsCount > 0
                   ? criticalIncidentsCount > 0
-                    ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
-                    : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border border-[var(--pg-warn-border)]'
-                  : 'text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface)]'
+                    ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border-[var(--pg-danger-border)]'
+                    : 'bg-[var(--pg-warn-soft)] text-[var(--pg-warn)] border-[var(--pg-warn-border)]'
+                  : 'border-transparent text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface)]'
               }`}
             >
               <Bell className="w-3.5 h-3.5" />
               <span>{activeIncidentsCount > 99 ? '99+' : activeIncidentsCount}</span>
             </button>
 
-            {/* Export Report */}
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<FileBarChart2 className="w-3.5 h-3.5" />}
               onClick={onExportReport}
-              title={t('layout.exportReport')}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
             >
-              <FileBarChart2 className="w-3.5 h-3.5" /> {t('layout.exportReport')}
-            </button>
-
-            {/* Contextual Primary Add Action */}
-            {primaryAction && (
-              <>
-                <div className="w-px h-4 bg-[var(--pg-border)] mx-1" />
-                {primaryAction.type === 'single' ? (
-                  <button
-                    type="button"
-                    onClick={primaryAction.onClick}
-                    className="pg-btn-primary px-3.5 py-1.5 rounded-[10px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> {primaryAction.label}
-                  </button>
-                ) : (
-                  <div className="relative" ref={addMenuRef}>
-                    <button
-                      type="button"
-                      onClick={() => setAddMenuOpen((v) => !v)}
-                      aria-expanded={addMenuOpen}
-                      aria-haspopup="menu"
-                      className="pg-btn-primary px-3.5 py-1.5 rounded-[10px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      {primaryAction.label}
-                      <ChevronDown className="w-3.5 h-3.5 opacity-80" />
-                    </button>
-                    {addMenuOpen && (
-                      <div
-                        role="menu"
-                        className="absolute right-0 top-full mt-2 z-40 w-64 rounded-xl border border-[var(--pg-border)] bg-[var(--pg-surface)] p-1.5 shadow-xl"
-                      >
-                        {primaryAction.items.map((item) => (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAddMenuOpen(false);
-                              item.onClick();
-                            }}
-                            className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-[var(--pg-surface-hover)] flex items-start gap-2.5 transition-colors duration-150"
-                          >
-                            <div className="mt-0.5 w-7 h-7 rounded-lg bg-[var(--pg-accent-soft)] flex items-center justify-center shrink-0">
-                              <AddItemIcon kind={item.icon} />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-[var(--pg-text)] leading-snug">
-                                {item.label}
-                              </div>
-                              <div className="text-[11px] text-[var(--pg-text-muted)] leading-snug mt-0.5">
-                                {item.desc}
-                              </div>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
+              {t('layout.exportReport')}
+            </Button>
           </div>
         </header>
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-7 py-5 max-w-[1440px] w-full mx-auto">
-          {hero && (
-            <header className="mb-4 flex items-end justify-between gap-4">
-              <div className="min-w-0">
-                <h1 className="text-[22px] leading-snug font-semibold tracking-tight text-[var(--pg-text)]">
-                  {hero.title}
-                </h1>
-                <p className="mt-0.5 text-[13px] text-[var(--pg-text-secondary)]">{hero.subtitle}</p>
-              </div>
-            </header>
-          )}
-          {children}
+        <main className="relative z-10 flex-1 px-4 sm:px-5 lg:px-6 pt-4 pb-24 md:pb-4 max-w-[1280px] w-full mx-auto">
+          <div key={routeTransitionKey} className="pg-page-enter">
+            {children}
+          </div>
         </main>
       </div>
+
+      {/* Mobile (<768px) Frosted Bottom Tab Dock */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden fixed inset-x-0 bottom-0 z-40 border-t border-[var(--pg-glass-border)] bg-[var(--pg-sidebar)]/92 backdrop-blur-xl pb-[env(safe-area-inset-bottom)] shadow-lg"
+      >
+        <div
+          className="grid items-stretch h-[56px] px-1"
+          style={{ gridTemplateColumns: `repeat(${mobileDockItems.length}, minmax(0, 1fr))` }}
+        >
+          {mobileDockItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            const dotTone = getItemDotTone(item);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-label={item.label}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => onSelectTab(item.id)}
+                className={`pg-tactile-subtle relative flex flex-col items-center justify-center gap-0.5 select-none outline-none ${
+                  active ? 'text-[var(--pg-accent)]' : 'text-[var(--pg-text-muted)]'
+                }`}
+              >
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-[2px] rounded-b-full bg-[var(--pg-accent)]"
+                  />
+                )}
+                <span className="relative flex items-center justify-center">
+                  <Icon className="w-4.5 h-4.5" />
+                  {dotTone && (
+                    <span
+                      aria-hidden="true"
+                      className={`absolute -top-0.5 -right-1.5 w-2 h-2 rounded-full ring-2 ring-[var(--pg-sidebar)] ${dotTone}`}
+                    />
+                  )}
+                </span>
+                <span className={`text-[10.5px] leading-tight truncate max-w-full px-0.5 ${active ? 'font-semibold text-[var(--pg-text)]' : 'font-normal'}`}>
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {showSettings && (
         <SettingsModal
           theme={theme}
           onToggleTheme={onToggleTheme}
+          motionMode={motionMode}
+          onChangeMotionMode={onChangeMotionMode}
           onClose={() => setShowSettings(false)}
         />
       )}

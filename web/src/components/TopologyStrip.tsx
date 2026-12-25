@@ -204,7 +204,7 @@ export function TopologyStrip({
     // Col 1: Gateways (up to 2)
     const gwNodes: TopoNode[] = gateways.slice(0, 2).map((gw) => ({
       id: `gw-${gw.id}`,
-      title: clipText(gw.name, 16),
+      title: clipText(gw.name, 23),
       fullTitle: gw.name,
       line1: gw.ip_addrs[0] || gw.hostname || statusLabel(gw.status),
       line2:
@@ -231,7 +231,7 @@ export function TopologyStrip({
     // Col 2: Edge — APs on top, Compute hosts on bottom
     const apNodes: TopoNode[] = aps.slice(0, 2).map((ap) => ({
       id: `ap-${ap.id}`,
-      title: clipText(ap.name, 17),
+      title: clipText(ap.name, 20),
       fullTitle: ap.name,
       line1: ap.ip_addrs[0] || ap.hostname || statusLabel(ap.status),
       line2:
@@ -357,8 +357,8 @@ export function TopologyStrip({
 
     const hasGwCol = gwNodes.length > 0;
     const colPositions = hasGwCol
-      ? { wan: { x: 6, w: 138 }, gw: { x: 170, w: 138 }, edge: { x: 336, w: 148 }, probe: { x: 512, w: 118 } }
-      : { wan: { x: 16, w: 164 }, gw: { x: 0, w: 0 }, edge: { x: 226, w: 200 }, probe: { x: 474, w: 146 } };
+      ? { wan: { x: 6, w: 152 }, gw: { x: 180, w: 174 }, edge: { x: 376, w: 162 }, probe: { x: 560, w: 114 } }
+      : { wan: { x: 16, w: 176 }, gw: { x: 0, w: 0 }, edge: { x: 238, w: 224 }, probe: { x: 504, w: 156 } };
 
     const posWan = placeCol([wanNode], colPositions.wan.x, colPositions.wan.w);
     const posGw = hasGwCol ? placeCol(gwNodes, colPositions.gw.x, colPositions.gw.w) : [];
@@ -421,12 +421,20 @@ export function TopologyStrip({
           { label: t('overview.topo.colService'), x: colPositions.probe.x },
         ];
 
+    const mobileStages = [
+      { label: t('overview.topo.colIngress'), items: [wanNode] },
+      ...(gwNodes.length > 0 ? [{ label: t('overview.topo.colNetwork'), items: gwNodes }] : []),
+      ...(edgeNodes.length > 0 ? [{ label: t('overview.topo.colEdge'), items: edgeNodes }] : []),
+      ...(probeNodes.length > 0 ? [{ label: t('overview.topo.colService'), items: probeNodes }] : []),
+    ];
+
     return {
-      svgW: 636,
+      svgW: 680,
       svgH,
       nodes: [...posWan, ...posGw, ...posEdge, ...posProbes],
       edges,
       colHeaders,
+      mobileStages,
     };
   }, [networkDevices, serverHosts, monitors, activeByEntity, t, statusLabel, onSelectHost, onSelectNetwork, onSelectMonitor, onNavigateTab, onAddMonitor]);
 
@@ -440,9 +448,60 @@ export function TopologyStrip({
 
   return (
     <div className="w-full overflow-hidden">
+      {/* Mobile (<640px) High-Legibility Vertical Request-Path Flow */}
+      <div className="sm:hidden space-y-2.5">
+        {layout.mobileStages.map((stage, sIdx) => (
+          <div key={stage.label} className="space-y-1.5">
+            {sIdx > 0 && (
+              <div className="flex items-center gap-2 pl-3" aria-hidden="true">
+                <div className="w-px h-2.5 bg-[var(--pg-border-strong)]" />
+              </div>
+            )}
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--pg-text-muted)] px-1">
+              {stage.label}
+            </div>
+            <div className={`grid gap-2 ${stage.items.length > 1 ? 'grid-cols-1 xs:grid-cols-2' : 'grid-cols-1'}`}>
+              {stage.items.map((node) => {
+                const dotColor = healthColor(node.health);
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onClick={node.onClick}
+                    className={`pg-tactile-subtle w-full text-left rounded-xl px-3 py-2.5 bg-[var(--pg-surface-elevated)]/85 border flex items-center justify-between gap-2.5 ${
+                      node.dashed ? 'border-dashed' : ''
+                    }`}
+                    style={{ borderColor: healthStroke(node.health) }}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: dotColor }}
+                        />
+                        <span className="text-xs font-semibold text-[var(--pg-text)] truncate">
+                          {node.fullTitle}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--pg-text-secondary)] truncate mt-0.5 pl-4">
+                        {node.line1}
+                      </div>
+                    </div>
+                    <div className="text-[10.5px] font-mono text-[var(--pg-text-muted)] shrink-0 text-right max-w-[116px] truncate">
+                      {node.line2}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Tablet & Desktop (>=640px) Interactive 4-Column Bezier Pulse Topology */}
       <svg
         viewBox={`0 0 ${layout.svgW} ${layout.svgH}`}
-        className="w-full h-auto block select-none"
+        className="hidden sm:block w-full h-auto select-none"
         role="img"
         aria-label={t('overview.topo.title')}
       >
@@ -522,9 +581,9 @@ export function TopologyStrip({
               <circle cx={node.x + 13} cy={node.y + (isCompact ? 16 : 18)} r={3.6} fill={dotColor} />
               {/* Node title */}
               <text
-                x={node.x + 23}
+                x={node.x + 22}
                 y={node.y + (isCompact ? 20 : 22)}
-                fontSize={11.5}
+                fontSize={11}
                 fontWeight={600}
                 fill="var(--pg-text)"
               >
@@ -534,20 +593,20 @@ export function TopologyStrip({
               <text
                 x={node.x + 11}
                 y={node.y + (isCompact ? 36 : 41)}
-                fontSize={10}
+                fontSize={9.8}
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
                 fill="var(--pg-text-secondary)"
               >
-                {clipText(node.line1, Math.floor((node.w - 18) / 6.2))}
+                {clipText(node.line1, Math.floor((node.w - 16) / 5.9))}
               </text>
               {/* Secondary context metric */}
               <text
                 x={node.x + 11}
                 y={node.y + (isCompact ? 50 : 56)}
-                fontSize={9.8}
+                fontSize={9.6}
                 fill="var(--pg-text-muted)"
               >
-                {clipText(node.line2, Math.floor((node.w - 18) / 6.2))}
+                {clipText(node.line2, Math.floor((node.w - 16) / 5.9))}
               </text>
             </g>
           );

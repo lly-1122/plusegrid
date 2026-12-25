@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   Box,
   ChevronDown,
   ChevronRight,
@@ -11,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
+  Trash2,
 } from 'lucide-react';
 import { api, formatBytes, formatBytesRate, formatClock } from '../api/client';
 import { HostSettingsModal } from '../components/HostSettingsModal';
@@ -22,6 +22,14 @@ import {
   RouterWifiStationsTable,
 } from '../components/RouterDetailPanels';
 import { ChartSyncProvider, SyncChart } from '../components/SyncChart';
+import {
+  Button,
+  ConfirmDialog,
+  MoreMenu,
+  PageHeader,
+  SearchInput,
+  Segmented,
+} from '../components/ui';
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type {
@@ -68,8 +76,13 @@ export function HostDetailPage({
   const [range, setRange] = useState<TimeRangePreset>('1h');
   const [customWindow, setCustomWindow] = useState<{ from: number; to: number } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [showSettings, setShowSettings] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [containerSearch, setContainerSearch] = useState('');
+  const [containersAbnormalOnly, setContainersAbnormalOnly] = useState(false);
 
   const [selectedCid, setSelectedCid] = useState<string | null>(null);
   const [containerSeries, setContainerSeries] = useState<ContainerMetric[]>([]);
@@ -127,19 +140,18 @@ export function HostDetailPage({
     };
   }, [hostId, selectedCid, range, customWindow, liveTick]);
 
-  const handleScrapeNow = async () => {
-    setScraping(true);
-    setScrapeErr('');
-    try {
-      await api.scrapeHostNow(hostId);
-      await fetchAll();
-    } catch (err) {
-      setScrapeErr(err instanceof Error ? err.message : 'Scrape failed');
-      await fetchAll();
-    } finally {
-      setScraping(false);
-    }
-  };
+  const filteredContainers = useMemo(() => {
+    const q = containerSearch.trim().toLowerCase();
+    return containers.filter((c) => {
+      if (containersAbnormalOnly && c.state.toLowerCase() === 'running') return false;
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.image.toLowerCase().includes(q) ||
+        c.container_id.toLowerCase().includes(q)
+      );
+    });
+  }, [containers, containerSearch, containersAbnormalOnly]);
 
   const isPromHost = host?.config.source_type === 'prometheus';
   const effectiveScrapeError = scrapeErr || routerSnap?.scrape_error || '';
@@ -299,7 +311,6 @@ export function HostDetailPage({
   }
 
   const backLabel = isPromHost ? t('hostDetail.backNetwork') : t('hostDetail.back');
-  const sectionLabel = isPromHost ? t('nav.network') : t('nav.hosts');
 
   if (error && !host) {
     return (
@@ -318,6 +329,35 @@ export function HostDetailPage({
   if (!host) return null;
 
   const routerRole = (routerSnap?.role || host.config.router_role || '').toLowerCase();
+  const handleUnifiedRefresh = async () => {
+    setRefreshing(true);
+    setScrapeErr('');
+    try {
+      if (host?.config.source_type === 'prometheus') {
+        setScraping(true);
+        await api.scrapeHostNow(hostId);
+      }
+      await fetchAll();
+      onHostChanged();
+    } catch (err) {
+      setScrapeErr(err instanceof Error ? err.message : 'Scrape failed');
+    } finally {
+      setScraping(false);
+      setRefreshing(false);
+    }
+  };
+
+  const handleDeleteHost = async () => {
+    setDeleting(true);
+    try {
+      await api.deleteHost(hostId);
+      onHostChanged();
+      onBack();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const roleLabel =
     routerRole === 'gateway'
       ? t('router.role.gateway')
@@ -330,114 +370,102 @@ export function HostDetailPage({
 
   return (
     <div className="max-w-[1360px] mx-auto space-y-5">
-      {/* Mobile Breadcrumb (desktop header shows global breadcrumb) */}
-      <div className="flex lg:hidden items-center gap-1.5 text-xs text-[var(--pg-text-muted)]">
-        <button
-          type="button"
-          onClick={onBack}
-          className="hover:text-[var(--pg-text)] transition-colors duration-150"
-        >
-          {sectionLabel}
-        </button>
-        <ChevronRight className="w-3.5 h-3.5 opacity-60" />
-        <span className="text-[var(--pg-text-secondary)] truncate">{host.name}</span>
-      </div>
-
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex items-start gap-3 min-w-0">
-          <button
-            onClick={onBack}
-            className="mt-0.5 p-2 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
-            title={backLabel}
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-semibold tracking-tight text-[var(--pg-text)]">{host.name}</h1>
-              {isPromHost && (
-                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] whitespace-nowrap">
-                  {roleLabel}
-                </span>
-              )}
-              <span
-                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
-                  host.status === 'online'
-                    ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] border border-[var(--pg-ok-border)]'
-                    : host.status === 'offline'
-                      ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
-                      : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] border border-[var(--pg-border)]'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    host.status === 'online'
-                      ? 'bg-[var(--pg-ok-solid)]'
-                      : host.status === 'offline'
-                        ? 'bg-[var(--pg-danger-solid)]'
-                        : 'bg-[var(--pg-text-muted)]'
-                  }`}
-                />
-                {statusLabel(host.status)}
+      {/* Unified Detail PageHeader (32px back + uniform 32px actions + More menu) */}
+      <PageHeader
+        compact
+        onBack={onBack}
+        backLabel={backLabel}
+        title={host.name}
+        badges={
+          <>
+            {isPromHost && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                {roleLabel}
               </span>
-              {displayTags.map((tag) => (
-                <span
-                  key={tag}
-                  className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)]"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--pg-text-secondary)] mt-1">
-              {host.hostname && <span>{host.hostname}</span>}
-              {host.platform && <span>· {host.platform}</span>}
-              {host.arch && <span>· {host.arch}</span>}
-              {host.kernel && <span>· {t('hostDetail.kernel', { k: host.kernel })}</span>}
-              {host.ip_addrs.length > 0 && (
-                <span className="font-mono">· {host.ip_addrs.join(', ')}</span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <QuickMuteMenu
-            entityType="host"
-            entityId={host.id}
-            entityName={host.name}
-            activeSilence={activeSilences.find(
-              (s) =>
-                (s.entity_type === '' && s.entity_id === '') ||
-                (s.entity_type === 'host' && (s.entity_id === '' || s.entity_id === host.id)),
             )}
-            onChanged={onAlertsChanged}
-          />
-          {isPromHost && (
-            <button
-              onClick={handleScrapeNow}
-              disabled={scraping}
-              className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] disabled:opacity-50 transition-colors duration-150 whitespace-nowrap"
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
+                host.status === 'online'
+                  ? 'bg-[var(--pg-ok-soft)] text-[var(--pg-ok)] border border-[var(--pg-ok-border)]'
+                  : host.status === 'offline'
+                    ? 'bg-[var(--pg-danger-soft)] text-[var(--pg-danger)] border border-[var(--pg-danger-border)]'
+                    : 'bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] border border-[var(--pg-border)]'
+              }`}
             >
-              {scraping ? t('router.scraping') : t('router.scrapeNow')}
-            </button>
-          )}
-          <button
-            onClick={fetchAll}
-            className="p-2 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
-            title={t('common.refresh')}
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => setShowSettings(true)}
-            className="px-3 py-1.5 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] text-xs font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)] flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-          >
-            <Settings className="w-3.5 h-3.5" /> {isPromHost ? t('hostDetail.deviceSettings') : t('hostDetail.settings')}
-          </button>
-        </div>
-      </div>
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  host.status === 'online'
+                    ? 'bg-[var(--pg-ok-solid)]'
+                    : host.status === 'offline'
+                      ? 'bg-[var(--pg-danger-solid)]'
+                      : 'bg-[var(--pg-text-muted)]'
+                }`}
+              />
+              {statusLabel(host.status)}
+            </span>
+            {displayTags.map((tag) => (
+              <span
+                key={tag}
+                className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)]"
+              >
+                {tag}
+              </span>
+            ))}
+          </>
+        }
+        subtitle={
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--pg-text-secondary)]">
+            {host.hostname && <span>{host.hostname}</span>}
+            {host.platform && <span>· {host.platform}</span>}
+            {host.arch && <span>· {host.arch}</span>}
+            {host.kernel && <span>· {t('hostDetail.kernel', { k: host.kernel })}</span>}
+            {host.ip_addrs.length > 0 && <span className="font-mono">· {host.ip_addrs.join(', ')}</span>}
+          </div>
+        }
+        actions={
+          <>
+            <QuickMuteMenu
+              entityType="host"
+              entityId={host.id}
+              entityName={host.name}
+              activeSilence={activeSilences.find(
+                (s) =>
+                  (s.entity_type === '' && s.entity_id === '') ||
+                  (s.entity_type === 'host' && (s.entity_id === '' || s.entity_id === host.id)),
+              )}
+              onChanged={onAlertsChanged}
+            />
+            <Button
+              variant="secondary"
+              size="md"
+              loading={refreshing || scraping}
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={handleUnifiedRefresh}
+            >
+              {t('hostDetail.refreshAndScrape')}
+            </Button>
+            <MoreMenu
+              size="md"
+              items={[
+                {
+                  id: 'settings',
+                  label: isPromHost ? t('hostDetail.deviceSettings') : t('hostDetail.settings'),
+                  icon: <Settings className="w-3.5 h-3.5" />,
+                  onClick: () => setShowSettings(true),
+                },
+                {
+                  id: 'delete',
+                  label: t('common.delete'),
+                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                  danger: true,
+                  dividerBefore: true,
+                  onClick: () => setConfirmDelete(true),
+                },
+              ]}
+            />
+          </>
+        }
+      />
 
       {/* Active Incidents Strip */}
       {(() => {
@@ -624,30 +652,21 @@ export function HostDetailPage({
       {/* Gateway Campus Anti-Detection Guards */}
       {routerSnap && routerSnap.has_campus_guards && <RouterGuardStrip snapshot={routerSnap} />}
 
-      {/* Time Range Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 rounded-lg border border-[var(--pg-border)] bg-[var(--pg-surface)] p-0.5">
-          {PRESETS.map((p) => (
-            <button
-              key={p}
-              onClick={() => {
-                setCustomWindow(null);
-                setRange(p);
-              }}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                !customWindow && range === p
-                  ? 'bg-[var(--pg-accent-soft)] text-[var(--pg-accent)]'
-                  : 'text-[var(--pg-text-muted)] hover:text-[var(--pg-text)]'
-              }`}
-            >
-              {p}
-            </button>
-          ))}
-        </div>
+      {/* Sticky Time Range Bar (32px Segmented) */}
+      <div className="sticky top-[52px] md:top-12 z-10 -mx-1 px-1 py-2 bg-[var(--pg-canvas)]/90 backdrop-blur-xs flex flex-wrap items-center justify-between gap-3">
+        <Segmented
+          size="md"
+          value={customWindow ? ('' as TimeRangePreset) : range}
+          onChange={(p) => {
+            setCustomWindow(null);
+            setRange(p);
+          }}
+          options={PRESETS.map((p) => ({ value: p, label: <span className="font-mono">{p}</span> }))}
+        />
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {customWindow && (
-            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] tabular-nums">
+            <div className="flex items-center gap-2 h-8 px-2.5 rounded-[6px] bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] tabular-nums">
               <span>
                 {t('hostDetail.zoom', {
                   from: formatClock(customWindow.from, true),
@@ -655,6 +674,7 @@ export function HostDetailPage({
                 })}
               </span>
               <button
+                type="button"
                 onClick={() => setCustomWindow(null)}
                 className="inline-flex items-center gap-1 font-semibold hover:underline whitespace-nowrap"
               >
@@ -809,64 +829,82 @@ export function HostDetailPage({
         </div>
       ) : (
         <div className="pg-card rounded-2xl overflow-hidden">
-        <div className="px-5 py-3 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Box className="w-4 h-4 text-[var(--pg-info)]" />
-            <h2 className="text-[13px] font-semibold text-[var(--pg-text)]">
-              {t('hostDetail.containers')}
-            </h2>
-            <span className="text-xs text-[var(--pg-text-secondary)] tabular-nums">
-              {t('hostDetail.containersCount', {
-                running: host.containers_running,
-                total: host.containers_total,
-              })}
-            </span>
-          </div>
-          <span className="text-[11px] text-[var(--pg-text-muted)]">
-            {t('hostDetail.containersHint')}
-          </span>
-        </div>
-
-        {containers.length === 0 ? (
-          <div className="p-8 text-center text-xs text-[var(--pg-text-secondary)]">
-            {t('hostDetail.noContainers')}
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-[var(--pg-border-subtle)] text-[11px] font-medium text-[var(--pg-text-muted)] bg-[var(--pg-canvas)]/35">
-                  <th className="py-2.5 pl-4 pr-2 whitespace-nowrap">{t('hostDetail.col.container')}</th>
-                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.image')}</th>
-                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.state')}</th>
-                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.cpu')}</th>
-                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.memory')}</th>
-                  <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.net')}</th>
-                  <th className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">{t('hostDetail.col.pids')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--pg-border-subtle)]">
-                {containers.map((c) => {
-                  const isOpen = selectedCid === c.container_id;
-                  const running = c.state.toLowerCase() === 'running';
-                  return (
-                    <ContainerRowGroup
-                      key={c.container_id}
-                      container={c}
-                      running={running}
-                      isOpen={isOpen}
-                      loadingHistory={loadingContainer && isOpen}
-                      history={isOpen ? containerSeries : []}
-                      includeDate={includeDate}
-                      onToggle={() => setSelectedCid(isOpen ? null : c.container_id)}
-                    />
-                  );
+          <div className="px-5 py-3 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Box className="w-4 h-4 text-[var(--pg-info)] shrink-0" />
+              <h2 className="text-[13px] font-semibold text-[var(--pg-text)] whitespace-nowrap">
+                {t('hostDetail.containers')}
+              </h2>
+              <span className="text-xs text-[var(--pg-text-secondary)] tabular-nums whitespace-nowrap">
+                {t('hostDetail.containersCount', {
+                  running: host.containers_running,
+                  total: host.containers_total,
                 })}
-              </tbody>
-            </table>
+              </span>
+              <span className="hidden xl:inline text-[11px] text-[var(--pg-text-muted)] ml-1">
+                · {t('hostDetail.containersHint')}
+              </span>
+            </div>
+
+            {containers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <SearchInput
+                  value={containerSearch}
+                  onChange={setContainerSearch}
+                  placeholder={t('hostDetail.containersSearch')}
+                  className="w-48 sm:w-56"
+                />
+                <Button
+                  variant={containersAbnormalOnly ? 'primary' : 'secondary'}
+                  size="md"
+                  onClick={() => setContainersAbnormalOnly((v) => !v)}
+                >
+                  {t('hostDetail.containersAbnormalOnly')}
+                </Button>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+
+          {filteredContainers.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[var(--pg-text-secondary)]">
+              {t('hostDetail.noContainers')}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--pg-border-subtle)] text-[11px] font-medium text-[var(--pg-text-muted)] bg-[var(--pg-canvas)]/35">
+                    <th className="py-2.5 pl-4 pr-2 whitespace-nowrap">{t('hostDetail.col.container')}</th>
+                    <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.image')}</th>
+                    <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.state')}</th>
+                    <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.cpu')}</th>
+                    <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.memory')}</th>
+                    <th className="py-2.5 px-2 whitespace-nowrap">{t('hostDetail.col.net')}</th>
+                    <th className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">{t('hostDetail.col.pids')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--pg-border-subtle)]">
+                  {filteredContainers.map((c) => {
+                    const isOpen = selectedCid === c.container_id;
+                    const running = c.state.toLowerCase() === 'running';
+                    return (
+                      <ContainerRowGroup
+                        key={c.container_id}
+                        container={c}
+                        running={running}
+                        isOpen={isOpen}
+                        loadingHistory={loadingContainer && isOpen}
+                        history={isOpen ? containerSeries : []}
+                        includeDate={includeDate}
+                        onToggle={() => setSelectedCid(isOpen ? null : c.container_id)}
+                      />
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
 
       {showSettings && (
@@ -881,6 +919,16 @@ export function HostDetailPage({
             onHostChanged();
             onBack();
           }}
+        />
+      )}
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title={t('common.deleteConfirmTitle', { name: host.name })}
+          description={t('common.confirmAction')}
+          loading={deleting}
+          onConfirm={handleDeleteHost}
+          onCancel={() => setConfirmDelete(false)}
         />
       )}
     </div>

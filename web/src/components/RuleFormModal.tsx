@@ -1,5 +1,5 @@
-﻿import React, { useState } from 'react';
-import { ShieldAlert, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import type {
@@ -8,6 +8,7 @@ import type {
   AlertSeverity,
   NotificationChannel,
 } from '../types/monitor';
+import { Button, Modal } from './ui';
 
 interface RuleFormModalProps {
   existing?: AlertRule | null;
@@ -120,173 +121,161 @@ export function RuleFormModal({ existing, channels, onClose, onSaved }: RuleForm
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--pg-scrim)] backdrop-blur-xs p-4 overflow-y-auto">
-      <div className="pg-card w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden my-auto">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--pg-border)]">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[var(--pg-warn-soft)] border border-[var(--pg-warn-border)] text-[var(--pg-warn)] flex items-center justify-center">
-              <ShieldAlert className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--pg-text)]">
-                {isEdit ? t('ruleForm.titleEdit') : t('ruleForm.titleCreate')}
-              </h2>
-              <p className="text-xs text-[var(--pg-text-secondary)]">{t('ruleForm.subtitle')}</p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--pg-text-muted)] hover:text-[var(--pg-text)] hover:bg-[var(--pg-surface-hover)]"
+    <Modal
+      maxWidthClass="max-w-lg"
+      onClose={onClose}
+      icon={
+        <div className="w-8 h-8 rounded-[6px] bg-[var(--pg-warn-soft)] border border-[var(--pg-warn-border)] text-[var(--pg-warn)] flex items-center justify-center">
+          <ShieldAlert className="w-4 h-4" />
+        </div>
+      }
+      title={isEdit ? t('ruleForm.titleEdit') : t('ruleForm.titleCreate')}
+      subtitle={t('ruleForm.subtitle')}
+      footerRight={
+        <>
+          <Button variant="ghost" size="md" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            type="submit"
+            form="rule-form"
+            variant="primary"
+            size="md"
+            loading={saving}
+            disabled={!name.trim()}
           >
-            <X className="w-4 h-4" />
-          </button>
+            {saving ? t('common.saving') : isEdit ? t('common.saveChanges') : t('ruleForm.createBtn')}
+          </Button>
+        </>
+      }
+    >
+      <form id="rule-form" onSubmit={handleSubmit} className="p-5 space-y-4">
+        {error && (
+          <div className="rounded-[6px] bg-[var(--pg-danger-soft)] border border-[var(--pg-danger-border)] px-3.5 py-2.5 text-xs text-[var(--pg-danger)]">
+            {error}
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
+            {t('ruleForm.name')}
+          </label>
+          <input
+            type="text"
+            required
+            maxLength={80}
+            placeholder={t('ruleForm.namePlaceholder')}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="pg-input w-full rounded-[6px] px-3 py-2 text-sm"
+            autoFocus
+          />
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
-          {error && (
-            <div className="rounded-lg bg-[var(--pg-danger-soft)] border border-[var(--pg-danger-border)] px-3.5 py-2.5 text-xs text-[var(--pg-danger)]">
-              {error}
-            </div>
-          )}
-
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-              {t('ruleForm.name')}
+              {t('ruleForm.conditionType')}
             </label>
-            <input
-              type="text"
-              required
-              maxLength={80}
-              placeholder={t('ruleForm.namePlaceholder')}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="pg-input w-full rounded-lg px-3 py-2 text-sm"
-              autoFocus
-            />
+            <select
+              value={ruleType}
+              disabled={isEdit}
+              onChange={(e) => handleTypeChange(e.target.value as AlertRuleType)}
+              className="pg-input w-full rounded-[6px] px-3 py-2 text-xs disabled:opacity-60"
+            >
+              {RULE_TYPE_META.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {ruleTypeLabel(opt.value)}
+                </option>
+              ))}
+            </select>
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-                {t('ruleForm.conditionType')}
-              </label>
-              <select
-                value={ruleType}
-                disabled={isEdit}
-                onChange={(e) => handleTypeChange(e.target.value as AlertRuleType)}
-                className="pg-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
-              >
-                {RULE_TYPE_META.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {ruleTypeLabel(opt.value)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-                {t('ruleForm.severity')}
-              </label>
-              <select
-                value={severity}
-                onChange={(e) => setSeverity(e.target.value as AlertSeverity)}
-                className="pg-input w-full rounded-lg px-3 py-2 text-xs"
-              >
-                <option value="warning">{severityLabel('warning')}</option>
-                <option value="critical">{severityLabel('critical')}</option>
-              </select>
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
+              {t('ruleForm.severity')}
+            </label>
+            <select
+              value={severity}
+              onChange={(e) => setSeverity(e.target.value as AlertSeverity)}
+              className="pg-input w-full rounded-[6px] px-3 py-2 text-xs"
+            >
+              <option value="warning">{severityLabel('warning')}</option>
+              <option value="critical">{severityLabel('critical')}</option>
+            </select>
           </div>
+        </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {needsThreshold && (
-              <div>
-                <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-                  {t('ruleForm.threshold', { unit: typeMeta.unit ?? '%' })}
-                </label>
-                <input
-                  type="number"
-                  min={typeMeta.min ?? 1}
-                  max={typeMeta.max ?? 100}
-                  value={threshold}
-                  onChange={(e) => setThreshold(Number(e.target.value))}
-                  className="pg-input w-full rounded-lg px-3 py-2 text-xs tabular-nums"
-                />
-              </div>
-            )}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {needsThreshold && (
             <div>
               <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-                {t('ruleForm.duration')}
+                {t('ruleForm.threshold', { unit: typeMeta.unit ?? '%' })}
               </label>
               <input
                 type="number"
-                min={0}
-                max={86400}
-                value={durationSec}
-                onChange={(e) => setDurationSec(Number(e.target.value))}
-                className="pg-input w-full rounded-lg px-3 py-2 text-xs tabular-nums"
+                min={typeMeta.min ?? 1}
+                max={typeMeta.max ?? 100}
+                value={threshold}
+                onChange={(e) => setThreshold(Number(e.target.value))}
+                className="pg-input w-full rounded-[6px] px-3 py-2 text-xs tabular-nums"
               />
             </div>
-          </div>
-
+          )}
           <div>
             <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-              {isHostRule ? t('ruleForm.hostTags') : t('ruleForm.monGroups')}
+              {t('ruleForm.duration')}
             </label>
             <input
-              type="text"
-              placeholder={isHostRule ? t('ruleForm.hostTagsPlaceholder') : t('ruleForm.monGroupsPlaceholder')}
-              value={isHostRule ? tagsRaw : groupsRaw}
-              onChange={(e) => (isHostRule ? setTagsRaw(e.target.value) : setGroupsRaw(e.target.value))}
-              className="pg-input w-full rounded-lg px-3 py-2 text-xs"
+              type="number"
+              min={0}
+              max={86400}
+              value={durationSec}
+              onChange={(e) => setDurationSec(Number(e.target.value))}
+              className="pg-input w-full rounded-[6px] px-3 py-2 text-xs tabular-nums"
             />
           </div>
+        </div>
 
-          {channels.length > 0 && (
-            <div>
-              <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
-                {t('ruleForm.channels')}
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {channels.map((ch) => {
-                  const active = selectedChannels.includes(ch.id);
-                  return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => toggleChannel(ch.id)}
-                      className={`px-2.5 py-1 rounded-lg border text-xs transition-colors ${
-                        active
-                          ? 'border border-[var(--pg-accent-border)] bg-[var(--pg-accent-soft)] text-[var(--pg-accent)]'
-                          : 'border-[var(--pg-border)] bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)]'
-                      }`}
-                    >
-                      {ch.name}
-                    </button>
-                  );
-                })}
-              </div>
+        <div>
+          <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
+            {isHostRule ? t('ruleForm.hostTags') : t('ruleForm.monGroups')}
+          </label>
+          <input
+            type="text"
+            placeholder={isHostRule ? t('ruleForm.hostTagsPlaceholder') : t('ruleForm.monGroupsPlaceholder')}
+            value={isHostRule ? tagsRaw : groupsRaw}
+            onChange={(e) => (isHostRule ? setTagsRaw(e.target.value) : setGroupsRaw(e.target.value))}
+            className="pg-input w-full rounded-[6px] px-3 py-2 text-xs"
+          />
+        </div>
+
+        {channels.length > 0 && (
+          <div>
+            <label className="block text-xs font-medium text-[var(--pg-text-secondary)] mb-1.5">
+              {t('ruleForm.channels')}
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {channels.map((ch) => {
+                const active = selectedChannels.includes(ch.id);
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => toggleChannel(ch.id)}
+                    className={`h-7 px-2.5 rounded-[6px] border text-xs transition-colors duration-150 ${
+                      active
+                        ? 'border-[var(--pg-accent-border)] bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] font-medium'
+                        : 'border-[var(--pg-border-subtle)] bg-[var(--pg-surface-elevated)]/50 text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)]'
+                    }`}
+                  >
+                    {ch.name}
+                  </button>
+                );
+              })}
             </div>
-          )}
-
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--pg-border)]">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-3.5 py-2 rounded-lg text-xs font-medium text-[var(--pg-text-secondary)] hover:bg-[var(--pg-surface-hover)] whitespace-nowrap"
-            >
-              {t('common.cancel')}
-            </button>
-            <button
-              type="submit"
-              disabled={saving || !name.trim()}
-              className="px-4 py-2 rounded-lg text-xs font-semibold pg-btn-primary disabled:opacity-50 whitespace-nowrap"
-            >
-              {saving ? t('common.saving') : isEdit ? t('common.saveChanges') : t('ruleForm.createBtn')}
-            </button>
           </div>
-        </form>
-      </div>
-    </div>
+        )}
+      </form>
+    </Modal>
   );
 }

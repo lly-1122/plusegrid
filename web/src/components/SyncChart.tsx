@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useLayoutEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatClock } from '../api/client';
 import { useI18n } from '../i18n';
 
@@ -46,6 +46,7 @@ export interface ChartSeriesDef {
 interface SyncChartProps {
   title: string;
   subtitle?: string;
+  headerRight?: React.ReactNode;
   series: ChartSeriesDef[];
   height?: number;
   fixedMax?: number;
@@ -84,9 +85,36 @@ function findNearestIndex(points: { ts: number; v: number }[], targetTs: number)
   return lo;
 }
 
+/**
+ * Span-aware smart X-axis timestamp formatter:
+ * - <= 30m (15m preset): HH:mm:ss
+ * - 30m .. 36h (1h / 6h / 24h): HH:mm (clean, no noisy seconds; shows MM-DD HH:mm on first tick if multi-day on wide screen)
+ * - > 36h (7d / 30d): MM-DD on compact widths, MM-DD HH:mm on wide widths
+ */
+function formatSmartAxisTime(tsSec: number, spanSec: number, compactWidth: boolean, crossesDate: boolean, isFirstTick: boolean): string {
+  const d = new Date(tsSec * 1000);
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+
+  if (spanSec <= 1800) {
+    return `${hh}:${mm}:${ss}`;
+  }
+  if (spanSec <= 129600) {
+    if (crossesDate && !compactWidth && isFirstTick) {
+      return `${mo}-${da} ${hh}:${mm}`;
+    }
+    return `${hh}:${mm}`;
+  }
+  return compactWidth ? `${mo}-${da}` : `${mo}-${da} ${hh}:${mm}`;
+}
+
 export function SyncChart({
   title,
   subtitle,
+  headerRight,
   series,
   height = 172,
   fixedMax,
@@ -101,6 +129,7 @@ export function SyncChart({
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(320);
   const [localHoverTs, setLocalHoverTs] = useState<number | null>(null);
+  const [fullScale, setFullScale] = useState(false);
   const dragOriginRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -119,35 +148,108 @@ export function SyncChart({
     return () => ro.disconnect();
   }, []);
 
-  const pad = { top: 10, right: 16, bottom: 24, left: 54 };
-  const plotW = Math.max(40, width - pad.left - pad.right);
-  const plotH = Math.max(40, height - pad.top - pad.bottom);
-
   const primary = series[0]?.values ?? [];
-  const { minTs, maxTs, yMax } = useMemo(() => {
+  const { minTs, maxTs, rawMax, smartYMax, fullYMax, hasOutlierSpike } = useMemo(() => {
     let lo = Infinity;
     let hi = -Infinity;
     let maxV = 0;
+    const allVals: number[] = [];
+
     for (const s of series) {
       for (const p of s.values) {
         if (p.ts < lo) lo = p.ts;
         if (p.ts > hi) hi = p.ts;
-        if (Number.isFinite(p.v) && p.v > maxV) maxV = p.v;
+        if (Number.isFinite(p.v) && p.v >= 0) {
+          if (p.v > maxV) maxV = p.v;
+          allVals.push(p.v);
+        }
       }
     }
+
+    const fallbackMax = niceUpperBound(0, fixedMax, minMax);
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-      return { minTs: 0, maxTs: 1, yMax: niceUpperBound(0, fixedMax, minMax) };
+      return {
+        minTs: 0,
+        maxTs: 1,
+        rawMax: 0,
+        smartYMax: fallbackMax,
+        fullYMax: fallbackMax,
+        hasOutlierSpike: false,
+      };
     }
     if (lo === hi) {
       lo -= 30;
       hi += 30;
     }
+
+    const computedFullMax = niceUpperBound(maxV, fixedMax, minMax);
+    if (fixedMax !== undefined || allVals.length < 10 || maxV <= 0) {
+      return {
+        minTs: lo,
+        maxTs: hi,
+        rawMax: maxV,
+        smartYMax: computedFullMax,
+        fullYMax: computedFullMax,
+        hasOutlierSpike: false,
+      };
+    }
+
+    allVals.sort((a, b) => a - b);
+    const p95Idx = Math.min(allVals.length - 1, Math.floor(allVals.length * 0.95));
+    const p95 = allVals[p95Idx];
+
+    if (p95 > 0 && maxV > Math.max(minMax * 2.2, p95 * 2.6)) {
+      const clampedBound = niceUpperBound(p95 * 1.28, undefined, minMax);
+      if (clampedBound < computedFullMax * 0.72 && clampedBound < maxV * 0.85) {
+        return {
+          minTs: lo,
+          maxTs: hi,
+          rawMax: maxV,
+          smartYMax: clampedBound,
+          fullYMax: computedFullMax,
+          hasOutlierSpike: true,
+        };
+      }
+    }
+
     return {
       minTs: lo,
       maxTs: hi,
-      yMax: niceUpperBound(maxV, fixedMax, minMax),
+      rawMax: maxV,
+      smartYMax: computedFullMax,
+      fullYMax: computedFullMax,
+      hasOutlierSpike: false,
     };
   }, [series, fixedMax, minMax]);
+
+  const yMax = hasOutlierSpike && !fullScale ? smartYMax : fullYMax;
+
+  // Fixed width per series readout (in "ch") so hover values never reflow the header.
+  const valueWidths = useMemo(() => {
+    return series.map((s) => {
+      let maxLen = 1;
+      const consider = (v: number) => {
+        const len = formatValue(v).length;
+        if (len > maxLen) maxLen = len;
+      };
+      consider(0);
+      consider(rawMax);
+      const n = s.values.length;
+      if (n > 0) {
+        consider(s.values[n - 1].v);
+        const step = Math.max(1, Math.floor(n / 64));
+        for (let i = 0; i < n; i += step) consider(s.values[i].v);
+      }
+      return maxLen;
+    });
+  }, [series, rawMax, formatValue]);
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => yMax * r);
+  const maxYLabelLen = Math.max(4, ...yTicks.map((tv) => formatValue(tv).length));
+  const padLeft = Math.min(92, Math.max(54, Math.ceil(maxYLabelLen * 6.8 + 14)));
+  const pad = { top: 10, right: 14, bottom: 24, left: padLeft };
+  const plotW = Math.max(40, width - pad.left - pad.right);
+  const plotH = Math.max(40, height - pad.top - pad.bottom);
 
   const xOf = (ts: number) => pad.left + ((ts - minTs) / Math.max(1, maxTs - minTs)) * plotW;
   const yOf = (v: number) => pad.top + plotH - (Math.max(0, Math.min(yMax, v)) / Math.max(1e-9, yMax)) * plotH;
@@ -170,11 +272,38 @@ export function SyncChart({
     });
   }, [activeHoverTs, series, primary.length]);
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => yMax * r);
-  const xTickCount = width < 360 ? 3 : 5;
+  const spanSec = Math.max(1, maxTs - minTs);
+  const compactWidth = width < 440;
+  const crossesDate = useMemo(() => {
+    if (minTs <= 0 || maxTs <= 0) return false;
+    const d1 = new Date(minTs * 1000);
+    const d2 = new Date(maxTs * 1000);
+    return d1.getDate() !== d2.getDate() || d1.getMonth() !== d2.getMonth();
+  }, [minTs, maxTs]);
+
+  const xTickCount = width < 380 ? 3 : width < 520 ? 4 : 5;
   const xTicks = Array.from({ length: xTickCount }, (_, i) =>
     Math.round(minTs + (i / (xTickCount - 1)) * (maxTs - minTs)),
   );
+
+  // Outlier peak triangles along top edge when clamped
+  const clampedMarkers = useMemo(() => {
+    if (!hasOutlierSpike || fullScale) return [];
+    const markers: { x: number; color: string; val: number }[] = [];
+    for (const s of series) {
+      let lastMarkerX = -999;
+      for (const p of s.values) {
+        if (p.v > yMax) {
+          const px = padLeft + ((p.ts - minTs) / Math.max(1, maxTs - minTs)) * plotW;
+          if (Math.abs(px - lastMarkerX) >= 9) {
+            markers.push({ x: px, color: s.color, val: p.v });
+            lastMarkerX = px;
+          }
+        }
+      }
+    }
+    return markers;
+  }, [hasOutlierSpike, fullScale, series, yMax, padLeft, minTs, maxTs, plotW]);
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (primary.length === 0) return;
@@ -218,6 +347,18 @@ export function SyncChart({
     }
   };
 
+  // Mobile & Tablet touch scrubbing (pan-y preserves native vertical page scroll)
+  const handleTouchScrub = (e: React.TouchEvent<SVGSVGElement>) => {
+    if (primary.length === 0 || e.touches.length === 0) return;
+    const touch = e.touches[0];
+    const rect = e.currentTarget.getBoundingClientRect();
+    setHover(tsOfX(touch.clientX - rect.left));
+  };
+
+  const handleTouchEnd = () => {
+    setHover(null);
+  };
+
   const brushX1 =
     sync?.brushStartTs != null && sync?.brushEndTs != null
       ? Math.max(pad.left, Math.min(pad.left + plotW, xOf(Math.min(sync.brushStartTs, sync.brushEndTs))))
@@ -229,41 +370,92 @@ export function SyncChart({
 
   const hoverPointTs = activeIndices?.[0]?.ts ?? null;
   const hoverX = hoverPointTs !== null ? xOf(hoverPointTs) : null;
+  const showHoverDate = includeDate || spanSec > 43200;
+
+  const timeChip =
+    primary.length > 0 ? (
+      <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] whitespace-nowrap tabular-nums shrink-0">
+        {formatClock(hoverPointTs ?? primary[primary.length - 1].ts, showHoverDate)}
+      </span>
+    ) : null;
+
+  const legendNodes = (
+    <>
+      {series.map((s, idx) => {
+        const pt = activeIndices ? activeIndices[idx] : s.values[s.values.length - 1];
+        return (
+          <div key={s.key} className="flex items-center gap-1.5 shrink-0">
+            <span
+              className="inline-block w-2 h-2 rounded-full shrink-0"
+              style={{ backgroundColor: s.color }}
+            />
+            <span className="text-[var(--pg-text-secondary)] whitespace-nowrap">{s.label}</span>
+            <span
+              className="inline-block font-medium text-[var(--pg-text)] whitespace-nowrap text-right"
+              style={{ minWidth: `${valueWidths[idx] ?? 4}ch` }}
+            >
+              {pt ? formatValue(pt.v) : '—'}
+            </span>
+          </div>
+        );
+      })}
+      {hasOutlierSpike && (
+        <button
+          type="button"
+          onClick={() => setFullScale((v) => !v)}
+          className={`pg-tactile-subtle h-6 px-2 rounded-[6px] border text-[11px] font-mono whitespace-nowrap inline-flex items-center gap-1 shrink-0 ${
+            fullScale
+              ? 'border-[var(--pg-accent-border)] bg-[var(--pg-accent-soft)] text-[var(--pg-accent)]'
+              : 'border-[var(--pg-warn-border)] bg-[var(--pg-warn-soft)] text-[var(--pg-warn)]'
+          }`}
+        >
+          <span>▲</span>
+          <span>
+            {fullScale
+              ? t('chart.smartScale')
+              : t('chart.spikeClamped', { max: formatValue(rawMax) })}
+          </span>
+        </button>
+      )}
+      {headerRight}
+    </>
+  );
+
+  // Narrow cards (e.g. the 3-up container mini charts): deterministic two-row header instead of
+  // auto-wrapping — title (ellipsised) + time on row 1, single non-wrapping legend row below.
+  const compactHeader = width < 420;
 
   return (
-    <div className="pg-card rounded-2xl p-4 select-none min-w-0 overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-        <div className="flex items-baseline gap-2 min-w-0">
-          <h3 className="text-[13px] font-semibold text-[var(--pg-text)]">
-            {title}
-          </h3>
-          {subtitle && (
-            <span className="text-[11px] text-[var(--pg-text-secondary)] truncate tabular-nums">{subtitle}</span>
-          )}
+    <div className="pg-card rounded-2xl p-3.5 sm:p-4 select-none min-w-0 overflow-hidden">
+      {compactHeader ? (
+        <div className="mb-2.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <h3 className="text-[13px] font-semibold text-[var(--pg-text)] truncate min-w-0">{title}</h3>
+            {subtitle && (
+              <span className="text-[11px] text-[var(--pg-text-secondary)] truncate tabular-nums shrink-0 max-w-[45%]">
+                {subtitle}
+              </span>
+            )}
+            {timeChip}
+          </div>
+          <div className="mt-1.5 flex items-center gap-2.5 text-xs tabular-nums whitespace-nowrap overflow-hidden">
+            {legendNodes}
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums">
-          {series.map((s, idx) => {
-            const pt = activeIndices ? activeIndices[idx] : s.values[s.values.length - 1];
-            return (
-              <div key={s.key} className="flex items-center gap-1.5">
-                <span
-                  className="inline-block w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: s.color }}
-                />
-                <span className="text-[var(--pg-text-secondary)]">{s.label}</span>
-                <span className="font-medium text-[var(--pg-text)]">
-                  {pt ? formatValue(pt.v) : '—'}
-                </span>
-              </div>
-            );
-          })}
-          {hoverPointTs !== null && (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)]">
-              {formatClock(hoverPointTs, includeDate)}
-            </span>
-          )}
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 mb-2.5">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h3 className="text-[13px] font-semibold text-[var(--pg-text)] whitespace-nowrap">{title}</h3>
+            {subtitle && (
+              <span className="text-[11px] text-[var(--pg-text-secondary)] truncate tabular-nums">{subtitle}</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2.5 sm:gap-x-3 gap-y-1 text-xs tabular-nums whitespace-nowrap">
+            {legendNodes}
+            {timeChip}
+          </div>
         </div>
-      </div>
+      )}
 
       <div ref={containerRef} className="w-full min-w-0 overflow-hidden">
         {primary.length === 0 ? (
@@ -278,11 +470,16 @@ export function SyncChart({
             width={width}
             height={height}
             viewBox={`0 0 ${width} ${height}`}
+            style={{ touchAction: 'pan-y' }}
             className={onBrushRange ? 'cursor-crosshair block w-full max-w-full' : 'block w-full max-w-full'}
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseLeave}
+            onTouchStart={handleTouchScrub}
+            onTouchMove={handleTouchScrub}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={handleTouchEnd}
           >
             <defs>
               {series.map((s) =>
@@ -330,7 +527,7 @@ export function SyncChart({
               );
             })}
 
-            {/* X axis labels */}
+            {/* Smart span-aware X axis labels */}
             {xTicks.map((ts, i) => (
               <text
                 key={i}
@@ -341,7 +538,7 @@ export function SyncChart({
                 fill="var(--pg-text-secondary)"
                 className="tabular-nums"
               >
-                {formatClock(ts, includeDate)}
+                {formatSmartAxisTime(ts, spanSec, compactWidth, crossesDate, i === 0)}
               </text>
             ))}
 
@@ -398,6 +595,16 @@ export function SyncChart({
                 </g>
               );
             })}
+
+            {/* Clamped outlier spike indicators along top edge */}
+            {clampedMarkers.map((m, idx) => (
+              <polygon
+                key={`spike-${idx}`}
+                points={`${m.x.toFixed(1)},${(pad.top - 3).toFixed(1)} ${(m.x - 4).toFixed(1)},${(pad.top + 4.5).toFixed(1)} ${(m.x + 4).toFixed(1)},${(pad.top + 4.5).toFixed(1)}`}
+                fill="var(--pg-warn-solid)"
+                opacity={0.92}
+              />
+            ))}
 
             {/* Synchronized crosshair hairline & active dots */}
             {hoverX !== null && hoverX >= pad.left && hoverX <= pad.left + plotW && (
