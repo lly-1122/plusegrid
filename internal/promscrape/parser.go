@@ -18,6 +18,8 @@ type Sample struct {
 // MetricSet holds parsed samples indexed by metric name for fast lookup.
 type MetricSet struct {
 	ByName map[string][]Sample
+	Help   map[string]string
+	Type   map[string]string
 	Total  int
 }
 
@@ -46,6 +48,8 @@ func (ms *MetricSet) Samples(name string) []Sample {
 func ParseText(r io.Reader) (*MetricSet, error) {
 	ms := &MetricSet{
 		ByName: make(map[string][]Sample, 64),
+		Help:   make(map[string]string, 32),
+		Type:   make(map[string]string, 32),
 	}
 	scanner := bufio.NewScanner(r)
 	buf := make([]byte, 0, 64*1024)
@@ -53,7 +57,11 @@ func ParseText(r io.Reader) (*MetricSet, error) {
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || line[0] == '#' {
+		if line == "" {
+			continue
+		}
+		if line[0] == '#' {
+			parseCommentMeta(line, ms)
 			continue
 		}
 		s, ok := parseLine(line)
@@ -67,6 +75,33 @@ func ParseText(r io.Reader) (*MetricSet, error) {
 		return ms, err
 	}
 	return ms, nil
+}
+
+func parseCommentMeta(line string, ms *MetricSet) {
+	rest := strings.TrimSpace(line[1:])
+	if strings.HasPrefix(rest, "HELP ") || strings.HasPrefix(rest, "HELP\t") {
+		body := strings.TrimSpace(rest[4:])
+		sp := strings.IndexAny(body, " \t")
+		if sp > 0 {
+			name := body[:sp]
+			desc := strings.TrimSpace(body[sp+1:])
+			if isValidMetricName(name) && desc != "" {
+				ms.Help[name] = desc
+			}
+		}
+		return
+	}
+	if strings.HasPrefix(rest, "TYPE ") || strings.HasPrefix(rest, "TYPE\t") {
+		body := strings.TrimSpace(rest[4:])
+		sp := strings.IndexAny(body, " \t")
+		if sp > 0 {
+			name := body[:sp]
+			typ := strings.ToLower(strings.TrimSpace(body[sp+1:]))
+			if isValidMetricName(name) && typ != "" {
+				ms.Type[name] = typ
+			}
+		}
+	}
 }
 
 func parseLine(line string) (Sample, bool) {

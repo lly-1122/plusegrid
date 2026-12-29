@@ -544,6 +544,28 @@ func (s *Store) migrate(ctx context.Context) error {
 			new_value TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_db_param_changes_host_ts ON db_param_changes(host_id, ts DESC, id DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS router_conntrack_records (
+			host_id TEXT NOT NULL,
+			dev_key TEXT NOT NULL,
+			mac TEXT NOT NULL DEFAULT '',
+			ip TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL DEFAULT '',
+			peak_entries INTEGER NOT NULL DEFAULT 0,
+			peak_ts INTEGER NOT NULL DEFAULT 0,
+			unreplied_at_peak INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (host_id, dev_key)
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS prom_custom_metrics_raw (
+			host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+			ts INTEGER NOT NULL,
+			metric_key TEXT NOT NULL,
+			value REAL NOT NULL,
+			PRIMARY KEY (host_id, metric_key, ts)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_prom_custom_metrics_ts ON prom_custom_metrics_raw(ts);`,
 	}
 
 	for _, stmt := range stmts {
@@ -1266,6 +1288,10 @@ func (s *Store) ListHostOverviews(ctx context.Context, now time.Time, offlineAft
 		if ds, ok := dbSnaps[h.ID]; ok {
 			dbSum = ds.ToSummary()
 		}
+		var routerForHealth *RouterSummary
+		if h.Config.EffectivePromKind(rSum) == "router" {
+			routerForHealth = rSum
+		}
 		out = append(out, HostOverview{
 			Host:              h,
 			Latest:            latest,
@@ -1273,7 +1299,7 @@ func (s *Store) ListHostOverviews(ctx context.Context, now time.Time, offlineAft
 			Database:          dbSum,
 			ContainersTotal:   cc.total,
 			ContainersRunning: cc.running,
-			Health:            ComputeHostHealthWithSubsystems(h.Status, latest, rSum, dbSum),
+			Health:            ComputeHostHealthWithSubsystems(h.Status, latest, routerForHealth, dbSum),
 		})
 	}
 	return out, nil
@@ -1340,6 +1366,11 @@ func (s *Store) GetHostOverview(ctx context.Context, id string, now time.Time, o
 		dbSum = ds.ToSummary()
 	}
 
+	var routerForHealth *RouterSummary
+	if h.Config.EffectivePromKind(rSum) == "router" {
+		routerForHealth = rSum
+	}
+
 	return HostOverview{
 		Host:              h,
 		Latest:            latest,
@@ -1347,7 +1378,7 @@ func (s *Store) GetHostOverview(ctx context.Context, id string, now time.Time, o
 		Database:          dbSum,
 		ContainersTotal:   tot,
 		ContainersRunning: int(run.Int64),
-		Health:            ComputeHostHealthWithSubsystems(h.Status, latest, rSum, dbSum),
+		Health:            ComputeHostHealthWithSubsystems(h.Status, latest, routerForHealth, dbSum),
 	}, nil
 }
 

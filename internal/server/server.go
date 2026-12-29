@@ -242,6 +242,7 @@ func (s *Server) buildRouter() http.Handler {
 	mux.Handle("GET /api/v1/hosts", protect(s.hostAPI.HandleList))
 	mux.Handle("POST /api/v1/hosts", protect(s.hostAPI.HandleCreate))
 	mux.Handle("POST /api/v1/hosts/test-pull", protect(s.hostAPI.HandleTestPull))
+	mux.Handle("POST /api/v1/hosts/test-scrape", protect(s.hostAPI.HandleTestScrape))
 	mux.Handle("GET /api/v1/hosts/{id}", protect(s.hostAPI.HandleGet))
 	mux.Handle("PATCH /api/v1/hosts/{id}", protect(s.hostAPI.HandleUpdate))
 	mux.Handle("DELETE /api/v1/hosts/{id}", protect(s.hostAPI.HandleDelete))

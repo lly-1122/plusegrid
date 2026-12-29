@@ -26,6 +26,148 @@ type Session struct {
 	UserAgent string `json:"user_agent"`
 }
 
+// PromCustomMetricSpec defines a user-selected custom Prometheus metric to collect and chart.
+type PromCustomMetricSpec struct {
+	Key         string            `json:"key"`
+	Metric      string            `json:"metric"`
+	LabelMatch  map[string]string `json:"label_match,omitempty"`
+	DisplayName string            `json:"display_name,omitempty"`
+	Unit        string            `json:"unit,omitempty"`
+	Kind        string            `json:"kind,omitempty"` // "gauge" | "counter"
+}
+
+// MaxPromCustomMetrics caps per-host custom Prometheus series to keep SQLite writes lightweight.
+const MaxPromCustomMetrics = 6
+
+// PromCustomPoint stores a single timestamped custom Prometheus metric value.
+type PromCustomPoint struct {
+	TS    int64   `json:"ts"`
+	Value float64 `json:"value"`
+}
+
+// PromCustomSeries groups a custom Prometheus metric definition with its queried time-series points.
+type PromCustomSeries struct {
+	Key         string            `json:"key"`
+	Metric      string            `json:"metric"`
+	DisplayName string            `json:"display_name"`
+	Unit        string            `json:"unit"`
+	Kind        string            `json:"kind"`
+	Points      []PromCustomPoint `json:"points"`
+}
+
+// BuildCustomMetricKey produces a stable, canonical key for a custom metric specification.
+func BuildCustomMetricKey(metric string, labels map[string]string) string {
+	m := strings.TrimSpace(metric)
+	if m == "" {
+		return ""
+	}
+	if len(labels) == 0 {
+		return m
+	}
+	keys := make([]string, 0, len(labels))
+	for k, v := range labels {
+		tk := strings.TrimSpace(k)
+		if tk == "" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		keys = append(keys, tk)
+	}
+	if len(keys) == 0 {
+		return m
+	}
+	// Simple insertion sort (labels map is tiny, avoids extra import in models.go)
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	var b strings.Builder
+	b.WriteString(m)
+	b.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strings.TrimSpace(labels[k]))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// NormalizeCustomMetrics trims, deduplicates, and caps custom Prometheus metric specs.
+func NormalizeCustomMetrics(specs []PromCustomMetricSpec) []PromCustomMetricSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]PromCustomMetricSpec, 0, len(specs))
+	seen := make(map[string]struct{}, len(specs))
+	for _, s := range specs {
+		metric := strings.TrimSpace(s.Metric)
+		if metric == "" || len(metric) > 160 {
+			continue
+		}
+		var cleanLabels map[string]string
+		if len(s.LabelMatch) > 0 {
+			cleanLabels = make(map[string]string, len(s.LabelMatch))
+			for k, v := range s.LabelMatch {
+				tk := strings.TrimSpace(k)
+				tv := strings.TrimSpace(v)
+				if tk != "" && tv != "" && len(tk) <= 64 && len(tv) <= 128 {
+					cleanLabels[tk] = tv
+				}
+			}
+			if len(cleanLabels) == 0 {
+				cleanLabels = nil
+			}
+		}
+		key := strings.TrimSpace(s.Key)
+		if key == "" {
+			key = BuildCustomMetricKey(metric, cleanLabels)
+		}
+		if len(key) > 220 {
+			key = key[:220]
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		kind := strings.ToLower(strings.TrimSpace(s.Kind))
+		if kind != "counter" && kind != "gauge" {
+			if strings.HasSuffix(metric, "_total") {
+				kind = "counter"
+			} else {
+				kind = "gauge"
+			}
+		}
+		disp := strings.TrimSpace(s.DisplayName)
+		if disp == "" {
+			disp = metric
+		}
+		if len(disp) > 80 {
+			disp = disp[:80]
+		}
+		unit := strings.TrimSpace(s.Unit)
+		if len(unit) > 24 {
+			unit = unit[:24]
+		}
+		out = append(out, PromCustomMetricSpec{
+			Key:         key,
+			Metric:      metric,
+			LabelMatch:  cleanLabels,
+			DisplayName: disp,
+			Unit:        unit,
+			Kind:        kind,
+		})
+		if len(out) >= MaxPromCustomMetrics {
+			break
+		}
+	}
+	return out
+}
+
 // HostConfig holds read-only agent collection, passive agent pull, or Prometheus pull settings.
 type HostConfig struct {
 	IntervalSec   int      `json:"interval_sec"`
@@ -33,19 +175,27 @@ type HostConfig struct {
 	LogPaths      []string `json:"log_paths,omitempty"`
 
 	// Pull-mode settings (empty SourceType or "agent" = push agent; "agent_pull" = passive pull agent; "prometheus" = router/exporter pull).
-	SourceType      string `json:"source_type,omitempty"`       // "" | "agent" | "agent_pull" | "prometheus"
-	ScrapeURL       string `json:"scrape_url,omitempty"`        // e.g. http://192.168.1.1:9100/metrics
-	PullURL         string `json:"pull_url,omitempty"`          // e.g. http://192.0.2.10:9109
-	ScrapeTimeout   int    `json:"scrape_timeout,omitempty"`    // seconds, default 8 (or 10 for agent_pull)
-	ProxyURL        string `json:"proxy_url,omitempty"`         // persisted in DB; cleared by SanitizeForAPI() before HTTP JSON output
-	ProxyDisplay    string `json:"proxy_display,omitempty"`     // redacted display URL (e.g. socks5://***@host:51080)
-	ProxyScheme     string `json:"proxy_scheme,omitempty"`      // socks5 | socks5h | http
-	HasProxy        bool   `json:"has_proxy,omitempty"`         // true when ProxyURL is configured
-	HasProxyAuth    bool   `json:"has_proxy_auth,omitempty"`    // true when ProxyURL contains userinfo
-	UseDefaultProxy bool   `json:"use_default_proxy,omitempty"` // reuse PG_DEFAULT_PROXY_URL when ProxyURL is empty
-	DBEnabled       bool   `json:"db_enabled,omitempty"`        // marks this host as an expected database/oGRAC instance
-	WanInterface    string `json:"wan_interface,omitempty"`     // optional interface override (e.g. eth1)
-	RouterRole      string `json:"router_role,omitempty"`       // "" | "gateway" | "ap"
+	SourceType      string                 `json:"source_type,omitempty"`       // "" | "agent" | "agent_pull" | "prometheus"
+	ScrapeURL       string                 `json:"scrape_url,omitempty"`        // e.g. http://192.168.1.1:9100/metrics
+	PullURL         string                 `json:"pull_url,omitempty"`          // e.g. http://192.0.2.10:9109
+	ScrapeTimeout   int                    `json:"scrape_timeout,omitempty"`    // seconds, default 8 (or 10 for agent_pull)
+	ProxyURL        string                 `json:"proxy_url,omitempty"`         // persisted in DB; cleared by SanitizeForAPI() before HTTP JSON output
+	ProxyDisplay    string                 `json:"proxy_display,omitempty"`     // redacted display URL (e.g. socks5://***@host:51080)
+	ProxyScheme     string                 `json:"proxy_scheme,omitempty"`      // socks5 | socks5h | http
+	HasProxy        bool                   `json:"has_proxy,omitempty"`         // true when ProxyURL is configured
+	HasProxyAuth    bool                   `json:"has_proxy_auth,omitempty"`    // true when ProxyURL contains userinfo
+	UseDefaultProxy bool                   `json:"use_default_proxy,omitempty"` // reuse PG_DEFAULT_PROXY_URL when ProxyURL is empty
+	DBEnabled       bool                   `json:"db_enabled,omitempty"`        // marks this host as an expected database/oGRAC instance
+	WanInterface    string                 `json:"wan_interface,omitempty"`     // optional interface override (e.g. eth1)
+	RouterRole      string                 `json:"router_role,omitempty"`       // "" | "gateway" | "ap"
+	PromKind        string                 `json:"prom_kind,omitempty"`         // "" | "auto" | "node" | "router" | "app"
+	PromAuthType    string                 `json:"prom_auth_type,omitempty"`    // "" | "none" | "bearer" | "basic"
+	PromAuthToken   string                 `json:"prom_auth_token,omitempty"`   // persisted in DB; cleared by SanitizedForAPI()
+	PromAuthUser    string                 `json:"prom_auth_user,omitempty"`    // persisted & displayed for basic auth
+	PromAuthPass    string                 `json:"prom_auth_pass,omitempty"`    // persisted in DB; cleared by SanitizedForAPI()
+	HasPromAuth     bool                   `json:"has_prom_auth,omitempty"`     // derived API flag indicating stored auth credentials
+	PromInsecureTLS bool                   `json:"prom_insecure_tls,omitempty"` // allow self-signed TLS certs on HTTPS /metrics
+	CustomMetrics   []PromCustomMetricSpec `json:"custom_metrics,omitempty"`    // up to 6 user-selected custom Prometheus metrics
 }
 
 // IsPrometheusPull returns true when this host is scraped via Prometheus HTTP pull instead of push agent.
@@ -58,20 +208,57 @@ func (c HostConfig) IsAgentPull() bool {
 	return c.SourceType == "agent_pull"
 }
 
-// PopulateProxyMetadata fills masked proxy display fields from ProxyURL without clearing ProxyURL.
+// EffectivePromKind resolves the effective Prometheus target profile ("node", "router", or "app"),
+// preserving 100% backward compatibility for legacy OpenWrt router targets whose PromKind is empty.
+func (c HostConfig) EffectivePromKind(router *RouterSummary) string {
+	if !c.IsPrometheusPull() {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(c.PromKind)) {
+	case "node", "router", "app":
+		return strings.ToLower(strings.TrimSpace(c.PromKind))
+	case "auto":
+		if c.RouterRole == "gateway" || c.RouterRole == "ap" {
+			return "router"
+		}
+		if router != nil && (router.Role == "gateway" || router.Role == "ap" || router.HasCampusGuards || router.WifiRadioUp >= 0) {
+			return "router"
+		}
+		if len(c.CustomMetrics) > 0 {
+			return "app"
+		}
+		return "auto"
+	default:
+		// Legacy pre-v1.2 records had empty PromKind and were all OpenWrt routers.
+		return "router"
+	}
+}
+
+// PopulateProxyMetadata fills masked proxy and auth display fields without clearing raw secrets.
 func (c *HostConfig) PopulateProxyMetadata() {
 	display, scheme, hasAuth := MaskProxyURL(c.ProxyURL)
 	c.ProxyDisplay = display
 	c.ProxyScheme = scheme
 	c.HasProxy = strings.TrimSpace(c.ProxyURL) != ""
 	c.HasProxyAuth = hasAuth
+	authType := strings.ToLower(strings.TrimSpace(c.PromAuthType))
+	switch authType {
+	case "bearer":
+		c.HasPromAuth = strings.TrimSpace(c.PromAuthToken) != ""
+	case "basic":
+		c.HasPromAuth = strings.TrimSpace(c.PromAuthUser) != "" || strings.TrimSpace(c.PromAuthPass) != ""
+	default:
+		c.HasPromAuth = false
+	}
 }
 
-// SanitizedForAPI returns a copy of HostConfig with masked proxy display populated and raw ProxyURL stripped.
+// SanitizedForAPI returns a copy of HostConfig with masked display metadata populated and raw secrets stripped.
 func (c HostConfig) SanitizedForAPI() HostConfig {
 	cp := c
 	cp.PopulateProxyMetadata()
 	cp.ProxyURL = ""
+	cp.PromAuthToken = ""
+	cp.PromAuthPass = ""
 	return cp
 }
 
@@ -82,6 +269,8 @@ func (c HostConfig) ForStorage() HostConfig {
 	cp.ProxyScheme = ""
 	cp.HasProxy = false
 	cp.HasProxyAuth = false
+	cp.HasPromAuth = false
+	cp.CustomMetrics = NormalizeCustomMetrics(cp.CustomMetrics)
 	return cp
 }
 
@@ -215,26 +404,49 @@ type ContainerMetric struct {
 	PIDs          int     `json:"pids"`
 }
 
+// RouterConntrackHost holds per-LAN-host active conntrack counts scraped from the gateway.
+type RouterConntrackHost struct {
+	MAC       string `json:"mac"`
+	IP        string `json:"ip"`
+	Name      string `json:"name"`
+	Entries   int    `json:"entries"`
+	Unreplied int    `json:"unreplied"`
+}
+
+// RouterConntrackRecord tracks the all-time peak conntrack entries observed per LAN device.
+type RouterConntrackRecord struct {
+	HostID          string `json:"host_id"`
+	DevKey          string `json:"dev_key"`
+	MAC             string `json:"mac"`
+	IP              string `json:"ip"`
+	Name            string `json:"name"`
+	PeakEntries     int    `json:"peak_entries"`
+	PeakTS          int64  `json:"peak_ts"`
+	UnrepliedAtPeak int    `json:"unreplied_at_peak"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
 // RouterSummary is a compact router telemetry summary embedded in HostOverview list payloads.
 type RouterSummary struct {
-	TS               int64   `json:"ts"`
-	Role             string  `json:"role"` // gateway | ap | generic
-	ScrapeMS         int64   `json:"scrape_ms"`
-	ScrapeError      string  `json:"scrape_error,omitempty"`
-	CPUSoftIRQPct    float64 `json:"cpu_softirq_pct"`
-	CPU0SoftIRQPct   float64 `json:"cpu0_softirq_pct"`
-	CPU1SoftIRQPct   float64 `json:"cpu1_softirq_pct"`
-	MemAvailBytes    uint64  `json:"mem_avail_bytes"`
-	ConntrackEntries int     `json:"conntrack_entries"`
-	ConntrackLimit   int     `json:"conntrack_limit"`
-	HasCampusGuards  bool    `json:"has_campus_guards"`
-	GuardsOK         bool    `json:"guards_ok"`
-	UA3FUp           int     `json:"ua3f_up"` // -1 N/A, 0 down, 1 ok
-	TTLHL128OK       int     `json:"ttl_hl_128_ok"`
-	Wan6KeepaliveOK  int     `json:"wan6_keepalive_ok"`
-	CampusAuthOK     int     `json:"campus_auth_ok"`
-	WifiRadioUp      int     `json:"wifi_radio_up"`
-	WifiClientsCount int     `json:"wifi_clients_count"`
+	TS               int64                `json:"ts"`
+	Role             string               `json:"role"` // gateway | ap | generic
+	ScrapeMS         int64                `json:"scrape_ms"`
+	ScrapeError      string               `json:"scrape_error,omitempty"`
+	CPUSoftIRQPct    float64              `json:"cpu_softirq_pct"`
+	CPU0SoftIRQPct   float64              `json:"cpu0_softirq_pct"`
+	CPU1SoftIRQPct   float64              `json:"cpu1_softirq_pct"`
+	MemAvailBytes    uint64               `json:"mem_avail_bytes"`
+	ConntrackEntries int                  `json:"conntrack_entries"`
+	ConntrackLimit   int                  `json:"conntrack_limit"`
+	ConntrackTop     *RouterConntrackHost `json:"conntrack_top,omitempty"`
+	HasCampusGuards  bool                 `json:"has_campus_guards"`
+	GuardsOK         bool                 `json:"guards_ok"`
+	UA3FUp           int                  `json:"ua3f_up"` // -1 N/A, 0 down, 1 ok
+	TTLHL128OK       int                  `json:"ttl_hl_128_ok"`
+	Wan6KeepaliveOK  int                  `json:"wan6_keepalive_ok"`
+	CampusAuthOK     int                  `json:"campus_auth_ok"`
+	WifiRadioUp      int                  `json:"wifi_radio_up"`
+	WifiClientsCount int                  `json:"wifi_clients_count"`
 }
 
 // HostOverview combines host metadata with latest metric snapshot and container counts.

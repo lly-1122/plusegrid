@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { formatBitrate, formatBytes, formatBytesRate } from '../api/client';
+import { formatBitrate, formatBytes, formatBytesRate, formatClock } from '../api/client';
 import { useI18n } from '../i18n';
-import type { RouterSnapshot } from '../types/monitor';
+import type { RouterConntrackRecord, RouterSnapshot } from '../types/monitor';
 
 function formatCompactCount(n?: number): string {
   if (!n || n <= 0) return '0';
@@ -258,6 +258,155 @@ export function RouterWifiStationsTable({ snapshot }: { snapshot: RouterSnapshot
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RouterConntrackHostsCard({
+  snapshot,
+  records = [],
+}: {
+  snapshot: RouterSnapshot;
+  records?: RouterConntrackRecord[];
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const rawHosts = snapshot.payload.conntrack_hosts ?? [];
+  const lanTotal = snapshot.payload.conntrack_lan_total ?? 0;
+  const active = rawHosts.filter((h) => h.mac !== '_other' && h.entries > 0);
+  if (active.length === 0 && lanTotal === 0) return null;
+
+  const sorted = [...active].sort((a, b) => b.entries - a.entries);
+  const visible = expanded ? sorted : sorted.slice(0, 5);
+  const topHost = sorted[0];
+  const maxEntries = Math.max(1, topHost?.entries ?? 1);
+
+  const recordMap = new Map<string, RouterConntrackRecord>();
+  for (const r of records) {
+    recordMap.set(r.dev_key.toLowerCase(), r);
+  }
+  const holder = records.length > 0 ? records[0] : null;
+
+  return (
+    <div className="pg-card rounded-2xl overflow-hidden">
+      <div className="px-5 py-3 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-[13px] font-semibold text-[var(--pg-text)] whitespace-nowrap">
+            {t('router.conntrackTitle')}
+          </h2>
+          <span className="text-xs text-[var(--pg-text-secondary)] tabular-nums whitespace-nowrap">
+            {t('router.conntrackTotal', { n: lanTotal })}
+          </span>
+        </div>
+        {topHost && (
+          <span className="text-xs text-[var(--pg-text-secondary)] tabular-nums whitespace-nowrap">
+            {t('router.conntrackTop', {
+              name: topHost.name || topHost.ip || topHost.mac || '—',
+              n: topHost.entries,
+            })}
+          </span>
+        )}
+      </div>
+
+      {sorted.length === 0 ? (
+        <div className="p-8 text-center text-xs text-[var(--pg-text-secondary)]">
+          {t('router.conntrackEmpty')}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[var(--pg-border-subtle)] text-[11px] font-medium text-[var(--pg-text-muted)] bg-[var(--pg-canvas)]/35">
+                <th className="py-2.5 pl-5 pr-3 whitespace-nowrap">{t('router.col.host')}</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">{t('router.col.ipMac')}</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">{t('router.col.connNow')}</th>
+                <th className="py-2.5 px-3 text-right whitespace-nowrap">{t('router.col.connUnreplied')}</th>
+                <th className="py-2.5 pl-3 pr-5 text-right whitespace-nowrap">{t('router.col.connPeak')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--pg-border-subtle)]">
+              {visible.map((h) => {
+                const key = (h.mac || `ip:${h.ip ?? ''}`).toLowerCase();
+                const rec = recordMap.get(key) ?? recordMap.get((h.ip ?? '').toLowerCase());
+                const pct = Math.max(2, Math.round((h.entries / maxEntries) * 100));
+                const isTop = topHost && h === topHost;
+                return (
+                  <tr key={key} className="hover:bg-[var(--pg-surface-hover)] transition-colors duration-150">
+                    <td className="py-2.5 pl-5 pr-3 font-medium text-[var(--pg-text)] whitespace-nowrap">
+                      {h.name || h.ip || h.mac || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                      {h.ip || '—'}
+                      {h.mac && h.mac !== h.ip ? ` · ${h.mac}` : ''}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span className="flex items-center gap-2.5 min-w-[150px]">
+                        <span className="hidden sm:block h-1.5 w-24 rounded-full bg-[var(--pg-surface-elevated)] overflow-hidden shrink-0">
+                          <span
+                            className={`block h-full rounded-full ${
+                              isTop ? 'bg-[var(--pg-info)]' : 'bg-[var(--pg-border-strong)]'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </span>
+                        <span className="tabular-nums font-medium text-[var(--pg-text)] whitespace-nowrap">
+                          {h.entries.toLocaleString()}
+                        </span>
+                      </span>
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right tabular-nums whitespace-nowrap ${
+                        (h.unreplied ?? 0) > 0
+                          ? 'text-[var(--pg-warn)] font-medium'
+                          : 'text-[var(--pg-text-muted)]'
+                      }`}
+                    >
+                      {(h.unreplied ?? 0) > 0 ? (h.unreplied ?? 0).toLocaleString() : '—'}
+                    </td>
+                    <td className="py-2.5 pl-3 pr-5 text-right tabular-nums text-[var(--pg-text-secondary)] whitespace-nowrap">
+                      {rec ? (
+                        <span>
+                          <span className="font-medium text-[var(--pg-text)]">
+                            {rec.peak_entries.toLocaleString()}
+                          </span>
+                          <span className="text-[11px] text-[var(--pg-text-muted)]">
+                            {' · '}
+                            {formatClock(rec.peak_ts, true)}
+                          </span>
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {sorted.length > 5 && (
+        <div className="py-2.5 border-t border-[var(--pg-border-subtle)] flex justify-center">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="px-3.5 py-1 rounded-full border border-[var(--pg-border-strong)] bg-[var(--pg-surface-elevated)] text-[11px] font-medium text-[var(--pg-text-secondary)] hover:text-[var(--pg-text)] transition-colors duration-150"
+          >
+            {expanded ? t('router.collapse') : t('router.expandAll', { n: sorted.length })}
+          </button>
+        </div>
+      )}
+
+      {holder && (
+        <div className="px-5 py-2.5 border-t border-[var(--pg-border-subtle)] text-[11px] text-[var(--pg-text-secondary)] tabular-nums">
+          {t('router.conntrackHolder', {
+            name: holder.name || holder.ip || holder.mac || '—',
+            n: holder.peak_entries.toLocaleString(),
+            time: formatClock(holder.peak_ts, true),
+          })}
         </div>
       )}
     </div>

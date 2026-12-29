@@ -415,7 +415,7 @@ func (e *Engine) evaluateOnceLocked(ctx context.Context) ([]postEvalAction, erro
 				hs := hostStates[h.ID]
 				dedupKey := makeDedupKey(rule.ID, store.EntityTypeHost, h.ID)
 				snap, hasSnap := routerSnaps[h.ID]
-				if hs.neverSeen || hs.rawOffline || !hasSnap {
+				if hs.neverSeen || hs.rawOffline || !hasSnap || h.Config.EffectivePromKind(h.Router) != "router" {
 					e.clearPendingKey(dedupKey)
 					continue
 				}

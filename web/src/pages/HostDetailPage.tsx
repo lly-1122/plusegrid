@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Box,
   ChevronDown,
@@ -17,6 +18,7 @@ import { HostSettingsModal } from '../components/HostSettingsModal';
 import { MetricBar } from '../components/MetricBar';
 import { QuickMuteMenu } from '../components/QuickMuteMenu';
 import {
+  RouterConntrackHostsCard,
   RouterDevicesTable,
   RouterGuardStrip,
   RouterWifiStationsTable,
@@ -37,10 +39,13 @@ import type {
   HostMetricsResponse,
   HostOverview,
   Incident,
+  PromCustomSeries,
+  RouterConntrackRecord,
   RouterSnapshot,
   Silence,
   TimeRangePreset,
 } from '../types/monitor';
+import { isNetworkDeviceHost, isPromAppHost, isPromNodeHost } from '../utils/hostKind';
 
 interface HostDetailPageProps {
   hostId: string;
@@ -70,6 +75,7 @@ export function HostDetailPage({
   const [host, setHost] = useState<HostOverview | null>(null);
   const [containers, setContainers] = useState<ContainerMetric[]>([]);
   const [routerSnap, setRouterSnap] = useState<RouterSnapshot | null>(null);
+  const [conntrackRecords, setConntrackRecords] = useState<RouterConntrackRecord[]>([]);
   const [scraping, setScraping] = useState(false);
   const [scrapeErr, setScrapeErr] = useState('');
   const [metrics, setMetrics] = useState<HostMetricsResponse | null>(null);
@@ -100,6 +106,7 @@ export function HostDetailPage({
       setHost(detailRes.host);
       setContainers(detailRes.containers ?? []);
       setRouterSnap(detailRes.router_snapshot ?? null);
+      setConntrackRecords(detailRes.conntrack_records ?? []);
       setMetrics(metricsRes);
       setError('');
     } catch (err) {
@@ -154,8 +161,13 @@ export function HostDetailPage({
   }, [containers, containerSearch, containersAbnormalOnly]);
 
   const isPromHost = host?.config.source_type === 'prometheus';
+  const isPullAgent = host?.config.source_type === 'agent_pull';
+  const isRouterHost = isNetworkDeviceHost(host);
+  const isPromApp = isPromAppHost(host);
+  const isPromNode = isPromNodeHost(host);
   const effectiveScrapeError = scrapeErr || routerSnap?.scrape_error || '';
   const routerPoints = metrics?.router_points ?? [];
+  const customSeries: PromCustomSeries[] = metrics?.custom_series ?? [];
   const points = metrics?.points ?? [];
   const includeDate =
     customWindow != null
@@ -208,14 +220,14 @@ export function HostDetailPage({
       net: [
         {
           key: 'rx',
-          label: isPromHost ? t('router.series.down') : t('hostDetail.series.rx'),
+          label: isRouterHost ? t('router.series.down') : t('hostDetail.series.rx'),
           color: 'var(--pg-chart-1)',
           fill: true,
           values: points.map((p) => ({ ts: p.ts, v: p.net_rx_bps })),
         },
         {
           key: 'tx',
-          label: isPromHost ? t('router.series.up') : t('hostDetail.series.tx'),
+          label: isRouterHost ? t('router.series.up') : t('hostDetail.series.tx'),
           color: 'var(--pg-chart-2)',
           values: points.map((p) => ({ ts: p.ts, v: p.net_tx_bps })),
         },
@@ -300,7 +312,7 @@ export function HostDetailPage({
         },
       ],
     };
-  }, [points, routerPoints, metrics?.resolution, isPromHost, t]);
+  }, [points, routerPoints, metrics?.resolution, isRouterHost, t]);
 
   if (loading && !host) {
     return (
@@ -310,7 +322,7 @@ export function HostDetailPage({
     );
   }
 
-  const backLabel = isPromHost ? t('hostDetail.backNetwork') : t('hostDetail.back');
+  const backLabel = isRouterHost ? t('hostDetail.backNetwork') : t('hostDetail.back');
 
   if (error && !host) {
     return (
@@ -333,7 +345,7 @@ export function HostDetailPage({
     setRefreshing(true);
     setScrapeErr('');
     try {
-      if (host?.config.source_type === 'prometheus') {
+      if (isPromHost || isPullAgent) {
         setScraping(true);
         await api.scrapeHostNow(hostId);
       }
@@ -364,7 +376,7 @@ export function HostDetailPage({
       : routerRole === 'ap'
         ? t('router.role.ap')
         : t('router.role.generic');
-  const displayTags = isPromHost
+  const displayTags = isRouterHost
     ? host.tags.filter((tag) => !HIDDEN_ROUTER_TAGS.has(tag.toLowerCase()))
     : host.tags;
 
@@ -378,9 +390,24 @@ export function HostDetailPage({
         title={host.name}
         badges={
           <>
-            {isPromHost && (
+            {isRouterHost && (
               <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] whitespace-nowrap">
                 {roleLabel}
+              </span>
+            )}
+            {isPromApp && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--pg-accent-soft)] border border-[var(--pg-accent-border)] text-[var(--pg-accent)] whitespace-nowrap">
+                {t('hosts.sourceApp')}
+              </span>
+            )}
+            {isPromNode && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--pg-surface-elevated)] border border-[var(--pg-border-subtle)] text-[var(--pg-text-secondary)] whitespace-nowrap">
+                {t('hosts.sourceNode')}
+              </span>
+            )}
+            {isPullAgent && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--pg-info-soft)] border border-[var(--pg-info-border)] text-[var(--pg-info)] whitespace-nowrap">
+                {t('hosts.sourcePull')}
               </span>
             )}
             <span
@@ -478,7 +505,7 @@ export function HostDetailPage({
         return (
           <div className="space-y-1.5">
             {hostIncs.map((inc) => {
-              const loc = localizeIncidentText(inc, locale, isPromHost);
+              const loc = localizeIncidentText(inc, locale, isRouterHost);
               return (
                 <button
                   key={inc.id}
@@ -507,6 +534,75 @@ export function HostDetailPage({
 
       {/* Unified Hardware & Live Summary Ribbon */}
       <section className="pg-card rounded-2xl overflow-hidden">
+        {isPromApp ? (
+          <div className="grid grid-cols-2 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-[var(--pg-border-subtle)]">
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('promApp.procCpu')}</span>
+                <Cpu className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {host.latest ? `${host.latest.cpu_pct.toFixed(1)}%` : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] truncate mt-1 font-mono">
+                {host.config.scrape_url}
+              </div>
+            </div>
+
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('promApp.procMem')}</span>
+                <HardDrive className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {host.latest && host.latest.mem_used_bytes > 0
+                  ? formatBytes(host.latest.mem_used_bytes, 1)
+                  : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                {host.latest && host.latest.mem_total_bytes > 0
+                  ? `${host.latest.mem_pct.toFixed(1)}% / ${formatBytes(host.latest.mem_total_bytes, 0)}`
+                  : t('hosts.appRssLabel')}
+              </div>
+            </div>
+
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('promApp.fdsGoroutines')}</span>
+                <Activity className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {host.latest && (host.latest.procs_total > 0 || host.latest.procs_running > 0)
+                  ? t('promApp.fdsLabel', {
+                      fds: host.latest.procs_total,
+                      go: host.latest.procs_running,
+                    })
+                  : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
+                {t('hosts.appMetricsCount', { n: host.config.custom_metrics?.length ?? 0 })}
+              </div>
+            </div>
+
+            <div className="px-5 py-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
+                <span>{t('hostDetail.uptimeAgent')}</span>
+                <Clock className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
+                {host.latest && host.latest.uptime_sec > 0 ? formatUptime(host.latest.uptime_sec) : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1 truncate">
+                {routerSnap
+                  ? t('router.scrapeMeta', {
+                      ms: routerSnap.scrape_ms,
+                      time: formatRelativeTime(host.last_seen_at),
+                    })
+                  : t('hostDetail.seenAgo', { time: formatRelativeTime(host.last_seen_at) })}
+              </div>
+            </div>
+          </div>
+        ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-[var(--pg-border-subtle)]">
           <div className="px-5 py-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
@@ -520,21 +616,21 @@ export function HostDetailPage({
               </span>
             </div>
             <div className="text-[11px] text-[var(--pg-text-secondary)] truncate mt-1 tabular-nums">
-              {routerSnap
+              {isRouterHost && routerSnap
                 ? t('router.softirqSummary', {
                     c0: routerSnap.cpu0_softirq_pct.toFixed(1),
                     c1: routerSnap.cpu1_softirq_pct.toFixed(1),
                   })
-                : host.cpu_model || t('hostDetail.awaitingHw')}
+                : host.cpu_model || host.platform || t('hostDetail.awaitingHw')}
             </div>
           </div>
 
           <div className="px-5 py-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
-              <span>{routerSnap && routerSnap.mem_avail_bytes > 0 ? t('network.col.memory') : t('hostDetail.memory')}</span>
+              <span>{isRouterHost && routerSnap && routerSnap.mem_avail_bytes > 0 ? t('network.col.memory') : t('hostDetail.memory')}</span>
               <HardDrive className="w-3.5 h-3.5" />
             </div>
-            {routerSnap && routerSnap.mem_avail_bytes > 0 ? (
+            {isRouterHost && routerSnap && routerSnap.mem_avail_bytes > 0 ? (
               <>
                 <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
                   {t('router.memAvailShort', { avail: formatBytes(routerSnap.mem_avail_bytes, 1) })}{' '}
@@ -562,7 +658,7 @@ export function HostDetailPage({
             )}
           </div>
 
-          {routerSnap && routerSnap.role === 'ap' ? (
+          {isRouterHost && routerSnap && routerSnap.role === 'ap' ? (
             <div className="px-5 py-4">
               <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
                 <span>{t('router.wifiRadio')}</span>
@@ -582,7 +678,7 @@ export function HostDetailPage({
                 {routerSnap.payload.temp_c ? ` · ${t('router.temp', { t: routerSnap.payload.temp_c.toFixed(1) })}` : ''}
               </div>
             </div>
-          ) : routerSnap && routerSnap.conntrack_limit > 0 ? (
+          ) : isRouterHost && routerSnap && routerSnap.conntrack_limit > 0 ? (
             <div className="px-5 py-4">
               <div className="flex items-center justify-between text-[11px] font-medium text-[var(--pg-text-muted)] mb-1">
                 <span>{t('router.conntrack')}</span>
@@ -611,12 +707,14 @@ export function HostDetailPage({
                 <HardDrive className="w-3.5 h-3.5" />
               </div>
               <div className="text-base font-semibold tabular-nums text-[var(--pg-text)]">
-                {host.latest ? `${host.latest.disk_pct.toFixed(1)}%` : '—'}
+                {host.latest && host.latest.disk_total_bytes > 0 ? `${host.latest.disk_pct.toFixed(1)}%` : '—'}
               </div>
               <div className="text-[11px] text-[var(--pg-text-secondary)] tabular-nums mt-1">
-                {host.latest
+                {host.latest && host.latest.disk_total_bytes > 0
                   ? `${formatBytes(host.latest.disk_used_bytes)} / ${formatBytes(host.latest.disk_total_bytes)}`
-                  : formatBytes(host.disk_total_bytes)}
+                  : host.disk_total_bytes > 0
+                    ? formatBytes(host.disk_total_bytes)
+                    : '—'}
               </div>
             </div>
           )}
@@ -639,6 +737,7 @@ export function HostDetailPage({
             </div>
           </div>
         </div>
+        )}
       </section>
 
       {/* Prometheus Scrape Error Banner */}
@@ -650,7 +749,7 @@ export function HostDetailPage({
       )}
 
       {/* Gateway Campus Anti-Detection Guards */}
-      {routerSnap && routerSnap.has_campus_guards && <RouterGuardStrip snapshot={routerSnap} />}
+      {isRouterHost && routerSnap && routerSnap.has_campus_guards && <RouterGuardStrip snapshot={routerSnap} />}
 
       {/* Sticky Time Range Bar (32px Segmented) */}
       <div className="sticky top-[52px] md:top-12 z-10 -mx-1 px-1 py-2 bg-[var(--pg-canvas)]/90 backdrop-blur-xs flex flex-wrap items-center justify-between gap-3">
@@ -691,8 +790,97 @@ export function HostDetailPage({
         </div>
       </div>
 
-      {/* Synchronized Crosshair 6-Chart Grid */}
+      {/* Synchronized Crosshair Charts */}
       <ChartSyncProvider>
+        {isPromApp ? (
+          <div className="space-y-4">
+            {customSeries.length > 0 ? (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {customSeries.map((cs, idx) => {
+                  const colorVar = `var(--pg-chart-${(idx % 5) + 1})`;
+                  const unitLower = (cs.unit || '').toLowerCase();
+                  const fmtVal = (v: number) => {
+                    if (unitLower === 'b' || unitLower === 'bytes') return formatBytes(v, 1);
+                    if (unitLower === 'b/s' || unitLower === 'bytes/s') return formatBytesRate(v);
+                    if (unitLower === '%') return `${v.toFixed(1)}%`;
+                    const num = Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
+                    return cs.unit ? `${num} ${cs.unit}` : num;
+                  };
+                  return (
+                    <SyncChart
+                      key={cs.key}
+                      title={cs.display_name || cs.metric}
+                      subtitle={cs.kind === 'counter' ? `${cs.metric} · /s` : cs.metric}
+                      series={[
+                        {
+                          key: cs.key,
+                          label: cs.display_name || cs.metric,
+                          color: colorVar,
+                          fill: true,
+                          values: cs.points.map((p) => ({ ts: p.ts, v: p.value })),
+                        },
+                      ]}
+                      minMax={1}
+                      formatValue={fmtVal}
+                      onBrushRange={handleBrush}
+                      includeDate={includeDate}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="pg-card rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-[var(--pg-text-secondary)]">
+                  {t('promApp.noCustomMetrics')}
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Settings className="w-3.5 h-3.5" />}
+                  onClick={() => setShowSettings(true)}
+                  className="shrink-0"
+                >
+                  {t('promApp.openSettings')}
+                </Button>
+              </div>
+            )}
+
+            {points.length > 0 && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <SyncChart
+                  title={t('promApp.procCpu')}
+                  series={chartData.cpu}
+                  minMax={10}
+                  formatValue={(v) => `${v.toFixed(1)}%`}
+                  onBrushRange={handleBrush}
+                  includeDate={includeDate}
+                />
+                <SyncChart
+                  title={t('promApp.fdsGoroutines')}
+                  series={[
+                    {
+                      key: 'fds',
+                      label: 'Open FDs',
+                      color: 'var(--pg-chart-2)',
+                      fill: true,
+                      values: points.map((p) => ({ ts: p.ts, v: p.procs_total })),
+                    },
+                    {
+                      key: 'go',
+                      label: 'Goroutines',
+                      color: 'var(--pg-chart-4)',
+                      values: points.map((p) => ({ ts: p.ts, v: p.procs_running })),
+                    },
+                  ]}
+                  minMax={10}
+                  formatValue={(v) => `${Math.round(v)}`}
+                  onBrushRange={handleBrush}
+                  includeDate={includeDate}
+                />
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <SyncChart
             title={t('hostDetail.chart.cpu')}
@@ -730,7 +918,7 @@ export function HostDetailPage({
 
           <SyncChart
             title={
-              routerSnap?.payload.wan_interface
+              isRouterHost && routerSnap?.payload.wan_interface
                 ? `${t('hostDetail.chart.net')} (${routerSnap.payload.wan_interface})`
                 : t('hostDetail.chart.net')
             }
@@ -741,7 +929,7 @@ export function HostDetailPage({
             includeDate={includeDate}
           />
 
-          {isPromHost ? (
+          {isRouterHost ? (
             <SyncChart
               title={t('router.chart.softirq')}
               series={chartData.softirq}
@@ -770,7 +958,7 @@ export function HostDetailPage({
             includeDate={includeDate}
           />
 
-          {isPromHost && routerSnap?.role === 'ap' ? (
+          {isRouterHost && routerSnap?.role === 'ap' ? (
             <SyncChart
               title={t('router.chart.wifiClients')}
               series={chartData.wifiClients}
@@ -779,7 +967,7 @@ export function HostDetailPage({
               onBrushRange={handleBrush}
               includeDate={includeDate}
             />
-          ) : isPromHost ? (
+          ) : isRouterHost ? (
             <SyncChart
               title={t('router.chart.conntrack')}
               subtitle={
@@ -815,19 +1003,24 @@ export function HostDetailPage({
             />
           )}
         </div>
+        )}
       </ChartSyncProvider>
 
       {/* Router Telemetry Tables OR Docker Containers Section */}
-      {isPromHost && routerSnap ? (
+      {isRouterHost && routerSnap ? (
         <div className="space-y-4">
           {(routerSnap.role === 'ap' || (routerSnap.payload.wifi_stations?.length ?? 0) > 0) && (
             <RouterWifiStationsTable snapshot={routerSnap} />
+          )}
+          {((routerSnap.payload.conntrack_hosts?.length ?? 0) > 0 ||
+            (routerSnap.payload.conntrack_lan_total ?? 0) > 0) && (
+            <RouterConntrackHostsCard snapshot={routerSnap} records={conntrackRecords} />
           )}
           {(routerSnap.has_campus_guards || (routerSnap.payload.devices?.length ?? 0) > 0) && (
             <RouterDevicesTable snapshot={routerSnap} />
           )}
         </div>
-      ) : (
+      ) : isPromHost ? null : (
         <div className="pg-card rounded-2xl overflow-hidden">
           <div className="px-5 py-3 border-b border-[var(--pg-border-subtle)] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">

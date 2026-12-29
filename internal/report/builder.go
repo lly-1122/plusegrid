@@ -109,7 +109,7 @@ func Build(ctx context.Context, st *store.Store, req Request, now time.Time, off
 
 	var filtered []store.HostOverview
 	for _, h := range overviews {
-		isNet := h.Config.IsPrometheusPull()
+		isNet := h.Config.EffectivePromKind(h.Router) == "router"
 		switch scope {
 		case "hosts":
 			if isNet {
@@ -129,8 +129,8 @@ func Build(ctx context.Context, st *store.Store, req Request, now time.Time, off
 
 	// Deterministic ordering: servers first (by name), then network devices (gateway -> ap -> generic -> name)
 	sort.Slice(filtered, func(i, j int) bool {
-		ni := filtered[i].Config.IsPrometheusPull()
-		nj := filtered[j].Config.IsPrometheusPull()
+		ni := filtered[i].Config.EffectivePromKind(filtered[i].Router) == "router"
+		nj := filtered[j].Config.EffectivePromKind(filtered[j].Router) == "router"
 		if ni != nj {
 			return !ni
 		}
@@ -203,7 +203,7 @@ func Build(ctx context.Context, st *store.Store, req Request, now time.Time, off
 	for _, h := range filtered {
 		selectedHostIDs[h.ID] = true
 		snap, hasSnap := routerSnaps[h.ID]
-		isNet := h.Config.IsPrometheusPull()
+		isNet := h.Config.EffectivePromKind(h.Router) == "router"
 		role := resolveNodeRole(h, snap)
 		inTrafficBasis := !hasGatewayInScope || role == "gateway"
 
@@ -1164,7 +1164,7 @@ func topAlertSlice(m map[string]*TopAlertItem, limit int) []TopAlertItem {
 }
 
 func resolveNodeRole(h store.HostOverview, snap store.RouterSnapshot) string {
-	if !h.Config.IsPrometheusPull() {
+	if h.Config.EffectivePromKind(h.Router) != "router" {
 		return "server"
 	}
 	r := strings.ToLower(strings.TrimSpace(snap.Role))

@@ -26,6 +26,9 @@ import type {
   MonitorType,
   NotificationChannel,
   ProbeOutcome,
+  PromAuthType,
+  PromCustomMetricSpec,
+  PromKind,
   ReportCSVMode,
   ReportFormat,
   ReportPreset,
@@ -33,6 +36,8 @@ import type {
   ReportScope,
   RouterSnapshot,
   Silence,
+  TestPullResult,
+  TestScrapeResult,
   TimeRangePreset,
 } from '../types/monitor';
 
@@ -97,11 +102,21 @@ export const api = {
     tags: string[];
     interval_sec: number;
     docker_enabled: boolean;
-    source_type?: 'agent' | 'prometheus';
+    source_type?: 'agent' | 'agent_pull' | 'prometheus';
     scrape_url?: string;
+    pull_url?: string;
     scrape_timeout?: number;
+    proxy_url?: string;
+    use_default_proxy?: boolean;
     wan_interface?: string;
     router_role?: '' | 'gateway' | 'ap' | 'generic';
+    prom_kind?: PromKind;
+    prom_auth_type?: PromAuthType;
+    prom_auth_token?: string;
+    prom_auth_user?: string;
+    prom_auth_pass?: string;
+    prom_insecure_tls?: boolean;
+    custom_metrics?: PromCustomMetricSpec[];
   }) =>
     request<CreateHostResponse>('/api/v1/hosts', {
       method: 'POST',
@@ -117,11 +132,21 @@ export const api = {
       tags?: string[];
       interval_sec?: number;
       docker_enabled?: boolean;
-      source_type?: 'agent' | 'prometheus';
+      source_type?: 'agent' | 'agent_pull' | 'prometheus';
       scrape_url?: string;
+      pull_url?: string;
       scrape_timeout?: number;
+      proxy_url?: string;
+      use_default_proxy?: boolean;
       wan_interface?: string;
       router_role?: '' | 'gateway' | 'ap' | 'generic';
+      prom_kind?: PromKind;
+      prom_auth_type?: PromAuthType;
+      prom_auth_token?: string;
+      prom_auth_user?: string;
+      prom_auth_pass?: string;
+      prom_insecure_tls?: boolean;
+      custom_metrics?: PromCustomMetricSpec[];
     },
   ) =>
     request<{ host: HostDetailResponse['host'] }>(`/api/v1/hosts/${encodeURIComponent(id)}`, {
@@ -129,8 +154,39 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  testHostScrape: (payload: {
+    host_id?: string;
+    scrape_url: string;
+    proxy_url?: string;
+    use_default_proxy?: boolean;
+    timeout_sec?: number;
+    prom_auth_type?: PromAuthType;
+    prom_auth_token?: string;
+    prom_auth_user?: string;
+    prom_auth_pass?: string;
+    prom_insecure_tls?: boolean;
+    router_role?: string;
+  }) =>
+    request<TestScrapeResult>('/api/v1/hosts/test-scrape', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testHostPull: (payload: {
+    host_id?: string;
+    pull_url: string;
+    token?: string;
+    proxy_url?: string;
+    use_default_proxy?: boolean;
+    timeout_sec?: number;
+  }) =>
+    request<TestPullResult>('/api/v1/hosts/test-pull', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   scrapeHostNow: (id: string) =>
-    request<{ ok: boolean; router_snapshot: RouterSnapshot }>(
+    request<{ ok: boolean; router_snapshot?: RouterSnapshot }>(
       `/api/v1/hosts/${encodeURIComponent(id)}/scrape`,
       { method: 'POST' },
     ),
@@ -146,6 +202,7 @@ export const api = {
       install_command: string;
       binary_command: string;
       powershell_command: string;
+      pull_command?: string;
     }>(`/api/v1/hosts/${encodeURIComponent(id)}/rotate-token`, {
       method: 'POST',
     }),

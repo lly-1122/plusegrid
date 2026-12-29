@@ -43,6 +43,11 @@ type hostCounterBaseline struct {
 	cpus            map[string]cpuCounterState
 	netRx           map[string]float64
 	netTx           map[string]float64
+	diskRead        map[string]float64
+	diskWrite       map[string]float64
+	procCPU         float64
+	hasProcCPU      bool
+	customCounters  map[string]float64
 	devRx           map[string]float64
 	devTx           map[string]float64
 	staRx           map[string]float64
@@ -55,14 +60,54 @@ type hostCounterBaseline struct {
 	lastDevTxBPS    map[string]float64
 }
 
-// ConvertResult holds the converted host metrics, metadata, and router snapshot from one scrape.
+// ConvertResult holds the converted host metrics, metadata, custom metrics, and router snapshot from one scrape.
 type ConvertResult struct {
-	HasRateDelta bool // false on first scrape or after router reboot (baseline established, skip raw rate spike)
-	Rebooted     bool
-	Meta         *store.HostMetaUpdate
-	HostPoint    *store.HostMetricPoint
-	Snapshot     store.RouterSnapshot
-	RouterPoint  *store.RouterMetricPoint
+	HasRateDelta     bool // false on first scrape or after reboot when counter baselines are being established
+	Rebooted         bool
+	DetectedPromKind string // "node" | "router" | "app"
+	Meta             *store.HostMetaUpdate
+	HostPoint        *store.HostMetricPoint
+	Snapshot         store.RouterSnapshot
+	RouterPoint      *store.RouterMetricPoint
+	CustomValues     map[string]float64
+}
+
+// DetectPromKind classifies a scraped /metrics payload into "router", "node", or "app".
+func DetectPromKind(ms *MetricSet, configuredRole string) string {
+	role := strings.ToLower(strings.TrimSpace(configuredRole))
+	if role == "gateway" || role == "ap" {
+		return "router"
+	}
+	if ms == nil {
+		return "app"
+	}
+	if _, ok := ms.First("campus_ua3f_up"); ok {
+		return "router"
+	}
+	if _, ok := ms.First("campus_ttl_hl_128_ok"); ok {
+		return "router"
+	}
+	if _, ok := ms.First("campus_wan6_keepalive_ok"); ok {
+		return "router"
+	}
+	if _, ok := ms.First("campus_auth_ok"); ok {
+		return "router"
+	}
+	if len(ms.Samples("wifi_radio_up")) > 0 || len(ms.Samples("wifi_station_signal_dbm")) > 0 {
+		return "router"
+	}
+	for _, s := range ms.Samples("node_scrape_collector_success") {
+		if s.Labels["collector"] == "campus_router" {
+			return "router"
+		}
+	}
+	hasNodeCPU := len(ms.Samples("node_cpu_seconds_total")) > 0
+	_, hasMemTotal := ms.First("node_memory_MemTotal_bytes")
+	_, hasMemFree := ms.First("node_memory_MemFree_bytes")
+	if hasNodeCPU && (hasMemTotal || hasMemFree) {
+		return "node"
+	}
+	return "app"
 }
 
 // StateTracker converts Prometheus counter/gauge scrapes into rate metrics while safely
@@ -290,10 +335,54 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 		swapPct = round1(clampPct((swapTotalF - swapFreeF) / swapTotalF * 100))
 	}
 
-	// 5b. Optional /overlay (or /) flash/filesystem usage if exposed by exporter
-	diskTotalF, diskUsedF, diskPct := extractFilesystemUsage(ms)
+	// 5b. Resolve effective Prometheus target kind (router | node | app)
+	detectedKind := DetectPromKind(ms, host.Config.RouterRole)
+	effectiveKind := strings.ToLower(strings.TrimSpace(host.Config.PromKind))
+	if effectiveKind != "node" && effectiveKind != "router" && effectiveKind != "app" {
+		if effectiveKind == "" {
+			// Legacy empty PromKind preserves router behavior when router signals exist, else falls back cleanly.
+			effectiveKind = detectedKind
+		} else {
+			effectiveKind = detectedKind
+		}
+	}
 
-	// 6. Load average, Conntrack, Temperature
+	// 5c. Filesystem capacity & disk I/O throughput (for Linux node_exporter and OpenWrt /overlay)
+	diskTotalF, diskUsedF, diskPct := extractFilesystemUsage(ms, effectiveKind)
+	currDiskRead := extractDiskCounters(ms.Samples("node_disk_read_bytes_total"))
+	currDiskWrite := extractDiskCounters(ms.Samples("node_disk_written_bytes_total"))
+	diskReadBPS, diskWriteBPS := 0.0, 0.0
+	if validDelta {
+		for dev, cur := range currDiskRead {
+			if p, ok := prev.diskRead[dev]; ok {
+				diskReadBPS += safeCounterRate(p, cur, dtSec)
+			}
+		}
+		for dev, cur := range currDiskWrite {
+			if p, ok := prev.diskWrite[dev]; ok {
+				diskWriteBPS += safeCounterRate(p, cur, dtSec)
+			}
+		}
+	}
+
+	// 5d. Standard process/runtime metrics fallback for app/custom exporters (when node_* is absent)
+	procCPUVal, hasProcCPU := ms.First("process_cpu_seconds_total")
+	if len(cpuKeys) == 0 && hasProcCPU && validDelta && prev.hasProcCPU {
+		rate := safeCustomCounterRate(prev.procCPU, procCPUVal, dtSec)
+		totalCPUPct = round1(clampPct(rate * 100))
+	}
+	if memTotalF == 0 {
+		if rss, ok := ms.First("process_resident_memory_bytes"); ok && rss > 0 {
+			memUsedF = rss
+		}
+	}
+	if uptimeSec == 0 {
+		if startSec, ok := ms.First("process_start_time_seconds"); ok && startSec > 0 && float64(nowUnix) > startSec {
+			uptimeSec = float64(nowUnix) - startSec
+		}
+	}
+
+	// 6. Load average, Conntrack, Temperature, Processes/FDs/Goroutines
 	load1, _ := ms.First("node_load1")
 	load5, _ := ms.First("node_load5")
 	load15, _ := ms.First("node_load15")
@@ -307,7 +396,38 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 	}
 	tempC = round1(tempC)
 
-	procsRunningF, _ := ms.First("node_procs_running_total")
+	procsTotalF := 0.0
+	if openFDs, ok := ms.First("process_open_fds"); ok && openFDs >= 0 {
+		procsTotalF = openFDs
+	}
+	procsRunningF, hasProcsRunning := ms.First("node_procs_running_total")
+	if !hasProcsRunning {
+		if gr, ok := ms.First("go_goroutines"); ok && gr >= 0 {
+			procsRunningF = gr
+		}
+	}
+
+	// 6b. Extract user-selected custom Prometheus metrics (up to 6)
+	currCustomCounters := make(map[string]float64)
+	customValues := make(map[string]float64)
+	hasCustomCounterSpec := false
+	for _, spec := range store.NormalizeCustomMetrics(host.Config.CustomMetrics) {
+		val, matched := aggregateCustomMetric(ms, spec)
+		if !matched {
+			continue
+		}
+		if spec.Kind == "counter" {
+			hasCustomCounterSpec = true
+			currCustomCounters[spec.Key] = val
+			if validDelta && prev.customCounters != nil {
+				if p, ok := prev.customCounters[spec.Key]; ok {
+					customValues[spec.Key] = round3(safeCustomCounterRate(p, val, dtSec))
+				}
+			}
+		} else {
+			customValues[spec.Key] = round3(val)
+		}
+	}
 
 	// 7. Determine router role (gateway vs ap vs generic) & detect collector failure
 	campusCollectorFailed := false
@@ -471,6 +591,79 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 		ti := devices[i].RxBytesTotal + devices[i].TxBytesTotal
 		tj := devices[j].RxBytesTotal + devices[j].TxBytesTotal
 		return ti > tj
+	})
+
+	// 9b. Per-host Conntrack counts from campus_router collector
+	ctLANTotalF, _ := ms.First("campus_conntrack_lan_total")
+	ctHostMap := make(map[string]*store.RouterConntrackHost)
+	ensureCTHost := func(mac, ip, name string) *store.RouterConntrackHost {
+		lm := strings.ToLower(strings.TrimSpace(mac))
+		key := lm
+		if key == "" {
+			key = "ip:" + strings.ToLower(strings.TrimSpace(ip))
+		}
+		if cur, ok := ctHostMap[key]; ok {
+			if cur.IP == "" && ip != "" {
+				cur.IP = ip
+			}
+			if (cur.Name == "" || cur.Name == cur.IP) && name != "" {
+				cur.Name = name
+			}
+			return cur
+		}
+		ch := &store.RouterConntrackHost{
+			MAC:  lm,
+			IP:   strings.TrimSpace(ip),
+			Name: strings.TrimSpace(name),
+		}
+		if ch.Name == "" {
+			if ch.IP != "" {
+				ch.Name = ch.IP
+			} else {
+				ch.Name = lm
+			}
+		}
+		ctHostMap[key] = ch
+		return ch
+	}
+	for _, s := range ms.Samples("campus_conntrack_host_entries") {
+		mac := s.Labels["mac"]
+		ip := s.Labels["ip"]
+		if mac == "" && ip == "" {
+			continue
+		}
+		if s.Value >= 0 {
+			ensureCTHost(mac, ip, s.Labels["name"]).Entries = int(s.Value)
+		}
+	}
+	for _, s := range ms.Samples("campus_conntrack_host_unreplied") {
+		mac := s.Labels["mac"]
+		ip := s.Labels["ip"]
+		if mac == "" && ip == "" {
+			continue
+		}
+		if s.Value >= 0 {
+			ensureCTHost(mac, ip, s.Labels["name"]).Unreplied = int(s.Value)
+		}
+	}
+	ctHosts := make([]store.RouterConntrackHost, 0, len(ctHostMap))
+	for _, ch := range ctHostMap {
+		if ch.MAC != "" && ch.MAC != "_other" && ch.Name != "" && ch.Name != ch.IP && ch.Name != ch.MAC {
+			st.macToName[ch.MAC] = ch.Name
+		}
+		ctHosts = append(ctHosts, *ch)
+	}
+	sort.Slice(ctHosts, func(i, j int) bool {
+		if ctHosts[i].MAC == "_other" {
+			return false
+		}
+		if ctHosts[j].MAC == "_other" {
+			return true
+		}
+		if ctHosts[i].Entries != ctHosts[j].Entries {
+			return ctHosts[i].Entries > ctHosts[j].Entries
+		}
+		return ctHosts[i].Name < ctHosts[j].Name
 	})
 
 	// 10. 5G Wi-Fi Radios & Stations
@@ -647,6 +840,11 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 			cpus:            currCPUs,
 			netRx:           currNetRx,
 			netTx:           currNetTx,
+			diskRead:        currDiskRead,
+			diskWrite:       currDiskWrite,
+			procCPU:         procCPUVal,
+			hasProcCPU:      hasProcCPU,
+			customCounters:  currCustomCounters,
 			devRx:           currDevRx,
 			devTx:           currDevTx,
 			staRx:           currStaRx,
@@ -660,8 +858,8 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 		}
 	}
 
-	// 12. Build HostMetaUpdate from node_uname_info + scrape URL host
-	meta := buildHostMeta(host, ms, len(cpuKeys), uint64(memTotalF), uint64(diskTotalF), role)
+	// 12. Build HostMetaUpdate from node_uname_info + node_os_info + scrape URL host
+	meta := buildHostMeta(host, ms, len(cpuKeys), uint64(memTotalF), uint64(diskTotalF), role, effectiveKind)
 
 	// 13. Build RouterSnapshot
 	snap := store.RouterSnapshot{
@@ -686,25 +884,33 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 		WifiClientsCount: totalWifiClients,
 		WifiRadioUp:      wifiRadioUpInt,
 		Payload: store.RouterSnapshotPayload{
-			WanInterface: wanIface,
-			TempC:        tempC,
-			Cores:        cores,
-			CampusGuards: guards,
-			Devices:      devices,
-			WifiRadios:   radios,
-			WifiStations: stations,
+			WanInterface:      wanIface,
+			TempC:             tempC,
+			Cores:             cores,
+			CampusGuards:      guards,
+			Devices:           devices,
+			WifiRadios:        radios,
+			WifiStations:      stations,
+			ConntrackLANTotal: int(ctLANTotalF),
+			ConntrackHosts:    ctHosts,
 		},
 	}
 
+	// Pure gauge app exporters have no CPU or counter baselines to warm up; emit immediately on first scrape.
+	pureGaugeApp := effectiveKind == "app" && len(cpuKeys) == 0 && !hasProcCPU && !hasCustomCounterSpec
+	emitHostPoint := validDelta || pureGaugeApp
+
 	res := ConvertResult{
-		HasRateDelta: validDelta,
-		Rebooted:     rebooted,
-		Meta:         meta,
-		Snapshot:     snap,
+		HasRateDelta:     validDelta || pureGaugeApp,
+		Rebooted:         rebooted,
+		DetectedPromKind: detectedKind,
+		Meta:             meta,
+		Snapshot:         snap,
+		CustomValues:     customValues,
 	}
 
-	// Only emit time-series rate points when we have a valid counter delta (no first-scrape / reboot spikes!).
-	if validDelta {
+	// Only emit time-series rate points when we have a valid counter delta (or pure gauge app exporter).
+	if emitHostPoint {
 		res.HostPoint = &store.HostMetricPoint{
 			HostID:         host.ID,
 			TS:             nowUnix,
@@ -716,46 +922,51 @@ func (st *StateTracker) ConvertAt(host store.Host, ms *MetricSet, now time.Time,
 			DiskPct:        diskPct,
 			DiskUsedBytes:  uint64(diskUsedF),
 			DiskTotalBytes: uint64(diskTotalF),
+			DiskReadBPS:    math.Round(diskReadBPS),
+			DiskWriteBPS:   math.Round(diskWriteBPS),
 			NetRxBPS:       math.Round(netRxBPS),
 			NetTxBPS:       math.Round(netTxBPS),
 			Load1:          round2(load1),
 			Load5:          round2(load5),
 			Load15:         round2(load15),
 			UptimeSec:      uint64(uptimeSec),
+			ProcsTotal:     int(procsTotalF),
 			ProcsRunning:   int(procsRunningF),
 			TempC:          tempC,
 		}
-		guardsOKInt := -1
-		if hasCampusGuards {
-			if ua3fInt == 0 || ttlInt == 0 || wan6Int == 0 || authInt == 0 {
-				guardsOKInt = 0
-			} else {
-				guardsOKInt = 1
+		if effectiveKind == "router" {
+			guardsOKInt := -1
+			if hasCampusGuards {
+				if ua3fInt == 0 || ttlInt == 0 || wan6Int == 0 || authInt == 0 {
+					guardsOKInt = 0
+				} else {
+					guardsOKInt = 1
+				}
 			}
-		}
-		res.RouterPoint = &store.RouterMetricPoint{
-			HostID:           host.ID,
-			TS:               nowUnix,
-			CPU0Pct:          cpu0Pct,
-			CPU1Pct:          cpu1Pct,
-			CPU0SoftIRQPct:   cpu0SoftIRQ,
-			CPU1SoftIRQPct:   cpu1SoftIRQ,
-			ConntrackEntries: int(ctEntriesF),
-			ConntrackLimit:   int(ctLimitF),
-			WifiClientsCount: totalWifiClients,
-			WifiAvgSignalDBM: avgSig,
-			WifiMinSignalDBM: sigMin,
-			TempC:            tempC,
-			MemAvailBytes:    uint64(memAvailF),
-			GuardsOK:         guardsOKInt,
-			WifiRadioUp:      wifiRadioUpInt,
+			res.RouterPoint = &store.RouterMetricPoint{
+				HostID:           host.ID,
+				TS:               nowUnix,
+				CPU0Pct:          cpu0Pct,
+				CPU1Pct:          cpu1Pct,
+				CPU0SoftIRQPct:   cpu0SoftIRQ,
+				CPU1SoftIRQPct:   cpu1SoftIRQ,
+				ConntrackEntries: int(ctEntriesF),
+				ConntrackLimit:   int(ctLimitF),
+				WifiClientsCount: totalWifiClients,
+				WifiAvgSignalDBM: avgSig,
+				WifiMinSignalDBM: sigMin,
+				TempC:            tempC,
+				MemAvailBytes:    uint64(memAvailF),
+				GuardsOK:         guardsOKInt,
+				WifiRadioUp:      wifiRadioUpInt,
+			}
 		}
 	}
 
 	return res
 }
 
-func buildHostMeta(host store.Host, ms *MetricSet, cpuCores int, memTotal, diskTotal uint64, role string) *store.HostMetaUpdate {
+func buildHostMeta(host store.Host, ms *MetricSet, cpuCores int, memTotal, diskTotal uint64, role, promKind string) *store.HostMetaUpdate {
 	meta := &store.HostMetaUpdate{
 		OS:             "linux",
 		CPUCores:       cpuCores,
@@ -763,17 +974,34 @@ func buildHostMeta(host store.Host, ms *MetricSet, cpuCores int, memTotal, diskT
 		DiskTotalBytes: diskTotal,
 		AgentVersion:   "prom-pull",
 	}
-	switch role {
-	case "gateway":
-		meta.Platform = "OpenWrt Gateway"
-	case "ap":
-		meta.Platform = "OpenWrt 5G AP"
+	switch promKind {
+	case "router":
+		switch role {
+		case "gateway":
+			meta.Platform = "OpenWrt Gateway"
+		case "ap":
+			meta.Platform = "OpenWrt 5G AP"
+		default:
+			meta.Platform = "Network Router"
+		}
+	case "app":
+		meta.Platform = "Prometheus App"
 	default:
-		meta.Platform = "Prometheus Node"
+		meta.Platform = "Linux (node_exporter)"
+		if osInfo := ms.Samples("node_os_info"); len(osInfo) > 0 {
+			if pn := strings.TrimSpace(osInfo[0].Labels["pretty_name"]); pn != "" {
+				meta.Platform = pn
+			} else if nm := strings.TrimSpace(osInfo[0].Labels["name"]); nm != "" {
+				meta.Platform = nm
+			}
+		}
 	}
 
 	if unameSamples := ms.Samples("node_uname_info"); len(unameSamples) > 0 {
 		lbl := unameSamples[0].Labels
+		if v := strings.TrimSpace(lbl["sysname"]); v != "" {
+			meta.OS = strings.ToLower(v)
+		}
 		if v := lbl["nodename"]; v != "" {
 			meta.Hostname = v
 		}
@@ -900,28 +1128,103 @@ func round2(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
-// extractFilesystemUsage reads optional /overlay (preferred for OpenWrt) or / filesystem metrics.
-func extractFilesystemUsage(ms *MetricSet) (totalBytes, usedBytes, pct float64) {
+func round3(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
+
+func safeCustomCounterRate(prev, curr, dtSec float64) float64 {
+	if dtSec < minDeltaSec || dtSec > maxDeltaSec {
+		return 0
+	}
+	if curr < prev {
+		return 0
+	}
+	rate := (curr - prev) / dtSec
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
+		return 0
+	}
+	return rate
+}
+
+var virtualFSTypes = map[string]struct{}{
+	"tmpfs":       {},
+	"devtmpfs":    {},
+	"squashfs":    {},
+	"proc":        {},
+	"sysfs":       {},
+	"cgroup":      {},
+	"cgroup2":     {},
+	"nsfs":        {},
+	"autofs":      {},
+	"tracefs":     {},
+	"debugfs":     {},
+	"securityfs":  {},
+	"pstore":      {},
+	"mqueue":      {},
+	"hugetlbfs":   {},
+	"rpc_pipefs":  {},
+	"fusectl":     {},
+	"configfs":    {},
+	"ramfs":       {},
+	"binfmt_misc": {},
+	"bpf":         {},
+	"devpts":      {},
+}
+
+func isIgnoredFSType(fstype, promKind string) bool {
+	ft := strings.ToLower(strings.TrimSpace(fstype))
+	if ft == "" {
+		return false
+	}
+	if _, ok := virtualFSTypes[ft]; ok {
+		return true
+	}
+	// On standard Linux hosts, overlay is usually Docker container layers rather than root disk;
+	// on OpenWrt routers, /overlay is the actual writable flash partition.
+	if promKind != "router" && ft == "overlay" {
+		return true
+	}
+	return false
+}
+
+// extractFilesystemUsage reads primary filesystem capacity/usage.
+// For routers it prefers /overlay then /; for Linux node_exporter it filters virtual filesystems,
+// prefers /, and falls back to the largest real mounted filesystem.
+func extractFilesystemUsage(ms *MetricSet, promKind string) (totalBytes, usedBytes, pct float64) {
 	sizes := make(map[string]float64)
 	avails := make(map[string]float64)
 	for _, s := range ms.Samples("node_filesystem_size_bytes") {
+		if isIgnoredFSType(s.Labels["fstype"], promKind) {
+			continue
+		}
 		if mp := s.Labels["mountpoint"]; mp != "" && s.Value > 0 {
 			sizes[mp] = s.Value
 		}
 	}
 	for _, s := range ms.Samples("node_filesystem_avail_bytes") {
+		if isIgnoredFSType(s.Labels["fstype"], promKind) {
+			continue
+		}
 		if mp := s.Labels["mountpoint"]; mp != "" && s.Value >= 0 {
 			avails[mp] = s.Value
 		}
 	}
 	if len(avails) == 0 {
 		for _, s := range ms.Samples("node_filesystem_free_bytes") {
+			if isIgnoredFSType(s.Labels["fstype"], promKind) {
+				continue
+			}
 			if mp := s.Labels["mountpoint"]; mp != "" && s.Value >= 0 {
 				avails[mp] = s.Value
 			}
 		}
 	}
-	for _, mp := range []string{"/overlay", "/"} {
+
+	preferred := []string{"/", "/host", "/data"}
+	if promKind == "router" {
+		preferred = []string{"/overlay", "/"}
+	}
+	for _, mp := range preferred {
 		sz, okSz := sizes[mp]
 		av, okAv := avails[mp]
 		if okSz && okAv && sz > 0 && av <= sz {
@@ -929,7 +1232,127 @@ func extractFilesystemUsage(ms *MetricSet) (totalBytes, usedBytes, pct float64) 
 			return sz, used, round1(clampPct(used / sz * 100))
 		}
 	}
+
+	// Fallback: largest real filesystem with both size and avail
+	var bestSz, bestAv float64
+	for mp, sz := range sizes {
+		if strings.HasPrefix(mp, "/boot") || strings.HasPrefix(mp, "/snap") || strings.HasPrefix(mp, "/run") || strings.HasPrefix(mp, "/dev") {
+			continue
+		}
+		av, okAv := avails[mp]
+		if okAv && sz > bestSz && av <= sz {
+			bestSz = sz
+			bestAv = av
+		}
+	}
+	if bestSz > 0 {
+		used := bestSz - bestAv
+		return bestSz, used, round1(clampPct(used / bestSz * 100))
+	}
 	return 0, 0, 0
+}
+
+// extractDiskCounters collects per-device block I/O byte counters while excluding virtual devices
+// and partition duplicates when the parent whole-disk device is also present.
+func extractDiskCounters(samples []Sample) map[string]float64 {
+	raw := make(map[string]float64, len(samples))
+	for _, s := range samples {
+		dev := strings.TrimSpace(s.Labels["device"])
+		if dev == "" || s.Value < 0 {
+			continue
+		}
+		if isIgnoredBlockDevice(dev) {
+			continue
+		}
+		raw[dev] = s.Value
+	}
+	if len(raw) <= 1 {
+		return raw
+	}
+	filtered := make(map[string]float64, len(raw))
+	for dev, val := range raw {
+		if parent := partitionParentDevice(dev); parent != "" {
+			if _, hasParent := raw[parent]; hasParent {
+				continue
+			}
+		}
+		filtered[dev] = val
+	}
+	return filtered
+}
+
+func isIgnoredBlockDevice(dev string) bool {
+	for _, prefix := range []string{"loop", "ram", "zram", "sr", "fd", "dm-"} {
+		if strings.HasPrefix(dev, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// partitionParentDevice maps Linux partition names like sda1 -> sda, vda2 -> vda, nvme0n1p1 -> nvme0n1.
+func partitionParentDevice(dev string) string {
+	// NVMe / mmcblk / md partitions: <parent>p<digits>
+	if idx := strings.LastIndexByte(dev, 'p'); idx > 0 && idx < len(dev)-1 {
+		suffix := dev[idx+1:]
+		if allDigits(suffix) && (strings.HasPrefix(dev, "nvme") || strings.HasPrefix(dev, "mmcblk") || strings.HasPrefix(dev, "md")) {
+			return dev[:idx]
+		}
+	}
+	// sdX1 / vdX1 / xvdX1 / hdX1
+	for _, prefix := range []string{"sd", "vd", "xvd", "hd"} {
+		if strings.HasPrefix(dev, prefix) && len(dev) > len(prefix)+1 {
+			end := len(dev)
+			for end > len(prefix) && dev[end-1] >= '0' && dev[end-1] <= '9' {
+				end--
+			}
+			if end < len(dev) && end > len(prefix) {
+				return dev[:end]
+			}
+		}
+	}
+	return ""
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func aggregateCustomMetric(ms *MetricSet, spec store.PromCustomMetricSpec) (float64, bool) {
+	samples := ms.Samples(spec.Metric)
+	if len(samples) == 0 {
+		return 0, false
+	}
+	var sum float64
+	matched := 0
+	for _, s := range samples {
+		if len(spec.LabelMatch) > 0 {
+			ok := true
+			for k, want := range spec.LabelMatch {
+				if s.Labels[k] != want {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		sum += s.Value
+		matched++
+	}
+	if matched == 0 {
+		return 0, false
+	}
+	return sum, true
 }
 
 func boolInt(b bool) int {

@@ -133,21 +133,28 @@ func (h *Handler) HandleList(w http.ResponseWriter, r *http.Request) {
 // HandleCreate serves POST /api/v1/hosts.
 func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name            string   `json:"name"`
-		Tags            []string `json:"tags"`
-		IntervalSec     int      `json:"interval_sec"`
-		DockerEnabled   *bool    `json:"docker_enabled"`
-		SourceType      string   `json:"source_type"`
-		ScrapeURL       string   `json:"scrape_url"`
-		PullURL         string   `json:"pull_url"`
-		ScrapeTimeout   int      `json:"scrape_timeout"`
-		ProxyURL        string   `json:"proxy_url"`
-		UseDefaultProxy bool     `json:"use_default_proxy"`
-		DBEnabled       bool     `json:"db_enabled"`
-		WanInterface    string   `json:"wan_interface"`
-		RouterRole      string   `json:"router_role"`
+		Name            string                       `json:"name"`
+		Tags            []string                     `json:"tags"`
+		IntervalSec     int                          `json:"interval_sec"`
+		DockerEnabled   *bool                        `json:"docker_enabled"`
+		SourceType      string                       `json:"source_type"`
+		ScrapeURL       string                       `json:"scrape_url"`
+		PullURL         string                       `json:"pull_url"`
+		ScrapeTimeout   int                          `json:"scrape_timeout"`
+		ProxyURL        string                       `json:"proxy_url"`
+		UseDefaultProxy bool                         `json:"use_default_proxy"`
+		DBEnabled       bool                         `json:"db_enabled"`
+		WanInterface    string                       `json:"wan_interface"`
+		RouterRole      string                       `json:"router_role"`
+		PromKind        string                       `json:"prom_kind"`
+		PromAuthType    string                       `json:"prom_auth_type"`
+		PromAuthToken   string                       `json:"prom_auth_token"`
+		PromAuthUser    string                       `json:"prom_auth_user"`
+		PromAuthPass    string                       `json:"prom_auth_pass"`
+		PromInsecureTLS bool                         `json:"prom_insecure_tls"`
+		CustomMetrics   []store.PromCustomMetricSpec `json:"custom_metrics"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
@@ -180,6 +187,20 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		promKind := strings.ToLower(strings.TrimSpace(req.PromKind))
+		if promKind != "" && promKind != "auto" && promKind != "node" && promKind != "router" && promKind != "app" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prom_kind must be auto, node, router, or app"})
+			return
+		}
+		authType := strings.ToLower(strings.TrimSpace(req.PromAuthType))
+		if authType != "" && authType != "none" && authType != "bearer" && authType != "basic" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prom_auth_type must be none, bearer, or basic"})
+			return
+		}
+		if len(req.CustomMetrics) > store.MaxPromCustomMetrics {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "at most 6 custom_metrics are supported per host"})
+			return
+		}
 		cfg.SourceType = "prometheus"
 		cfg.ScrapeURL = validURL
 		cfg.DockerEnabled = false
@@ -195,6 +216,28 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		if role == "gateway" || role == "ap" || role == "generic" {
 			cfg.RouterRole = role
 		}
+		if promKind == "" {
+			// Default newly created Prometheus targets cleanly: explicit router role -> router, else auto-detect.
+			if role == "gateway" || role == "ap" {
+				promKind = "router"
+			} else if len(req.CustomMetrics) > 0 {
+				promKind = "app"
+			} else {
+				promKind = "auto"
+			}
+		}
+		cfg.PromKind = promKind
+		cfg.PromInsecureTLS = req.PromInsecureTLS
+		switch authType {
+		case "bearer":
+			cfg.PromAuthType = "bearer"
+			cfg.PromAuthToken = strings.TrimSpace(req.PromAuthToken)
+		case "basic":
+			cfg.PromAuthType = "basic"
+			cfg.PromAuthUser = strings.TrimSpace(req.PromAuthUser)
+			cfg.PromAuthPass = req.PromAuthPass
+		}
+		cfg.CustomMetrics = store.NormalizeCustomMetrics(req.CustomMetrics)
 
 	case "agent_pull":
 		validPullURL, err := agentpull.ValidatePullURL(req.PullURL)
@@ -254,8 +297,10 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cfg.IsPrometheusPull() {
-		if err := h.store.EnsureDefaultRouterAlertRules(r.Context()); err != nil {
-			h.logger.Warn("seed default router alert rules failed", "err", err)
+		if cfg.PromKind == "" || cfg.PromKind == "router" {
+			if err := h.store.EnsureDefaultRouterAlertRules(r.Context()); err != nil {
+				h.logger.Warn("seed default router alert rules failed", "err", err)
+			}
 		}
 		if h.promScraper != nil {
 			go func(id string) {
@@ -310,6 +355,9 @@ func (h *Handler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		if rs, err := h.store.GetRouterSnapshot(r.Context(), id); err == nil {
 			resp["router_snapshot"] = rs
 		}
+		if recs, err := h.store.ListRouterConntrackRecords(r.Context(), id); err == nil {
+			resp["conntrack_records"] = recs
+		}
 	}
 	if ov.Config.DBEnabled || ov.Database != nil {
 		if ds, err := h.store.GetDBSnapshot(r.Context(), id); err == nil {
@@ -333,21 +381,28 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name            *string  `json:"name"`
-		Tags            []string `json:"tags"`
-		IntervalSec     *int     `json:"interval_sec"`
-		DockerEnabled   *bool    `json:"docker_enabled"`
-		SourceType      *string  `json:"source_type"`
-		ScrapeURL       *string  `json:"scrape_url"`
-		PullURL         *string  `json:"pull_url"`
-		ScrapeTimeout   *int     `json:"scrape_timeout"`
-		ProxyURL        *string  `json:"proxy_url"`
-		UseDefaultProxy *bool    `json:"use_default_proxy"`
-		DBEnabled       *bool    `json:"db_enabled"`
-		WanInterface    *string  `json:"wan_interface"`
-		RouterRole      *string  `json:"router_role"`
+		Name            *string                       `json:"name"`
+		Tags            []string                      `json:"tags"`
+		IntervalSec     *int                          `json:"interval_sec"`
+		DockerEnabled   *bool                         `json:"docker_enabled"`
+		SourceType      *string                       `json:"source_type"`
+		ScrapeURL       *string                       `json:"scrape_url"`
+		PullURL         *string                       `json:"pull_url"`
+		ScrapeTimeout   *int                          `json:"scrape_timeout"`
+		ProxyURL        *string                       `json:"proxy_url"`
+		UseDefaultProxy *bool                         `json:"use_default_proxy"`
+		DBEnabled       *bool                         `json:"db_enabled"`
+		WanInterface    *string                       `json:"wan_interface"`
+		RouterRole      *string                       `json:"router_role"`
+		PromKind        *string                       `json:"prom_kind"`
+		PromAuthType    *string                       `json:"prom_auth_type"`
+		PromAuthToken   *string                       `json:"prom_auth_token"`
+		PromAuthUser    *string                       `json:"prom_auth_user"`
+		PromAuthPass    *string                       `json:"prom_auth_pass"`
+		PromInsecureTLS *bool                         `json:"prom_insecure_tls"`
+		CustomMetrics   *[]store.PromCustomMetricSpec `json:"custom_metrics"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
@@ -469,6 +524,77 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			cfg.RouterRole = role
 		}
 	}
+	promConfigChanged := false
+	if req.PromKind != nil {
+		pk := strings.ToLower(strings.TrimSpace(*req.PromKind))
+		if pk != "" && pk != "auto" && pk != "node" && pk != "router" && pk != "app" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prom_kind must be auto, node, router, or app"})
+			return
+		}
+		if pk != cfg.PromKind {
+			promConfigChanged = true
+		}
+		cfg.PromKind = pk
+	}
+	if req.PromInsecureTLS != nil {
+		if *req.PromInsecureTLS != cfg.PromInsecureTLS {
+			promConfigChanged = true
+		}
+		cfg.PromInsecureTLS = *req.PromInsecureTLS
+	}
+	if req.PromAuthType != nil {
+		at := strings.ToLower(strings.TrimSpace(*req.PromAuthType))
+		if at != "" && at != "none" && at != "bearer" && at != "basic" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prom_auth_type must be none, bearer, or basic"})
+			return
+		}
+		if at == "none" {
+			at = ""
+		}
+		if at != cfg.PromAuthType {
+			promConfigChanged = true
+		}
+		cfg.PromAuthType = at
+		if at == "" {
+			cfg.PromAuthToken = ""
+			cfg.PromAuthUser = ""
+			cfg.PromAuthPass = ""
+		}
+	}
+	if req.PromAuthToken != nil {
+		tok := strings.TrimSpace(*req.PromAuthToken)
+		// Anti-overwrite guard: keep existing secret when empty or masked placeholder ("***") on PATCH.
+		if tok != "" && !store.IsMaskedProxyPlaceholder(tok) {
+			if tok != cfg.PromAuthToken {
+				promConfigChanged = true
+			}
+			cfg.PromAuthToken = tok
+		}
+	}
+	if req.PromAuthUser != nil {
+		u := strings.TrimSpace(*req.PromAuthUser)
+		if u != cfg.PromAuthUser {
+			promConfigChanged = true
+		}
+		cfg.PromAuthUser = u
+	}
+	if req.PromAuthPass != nil {
+		pass := *req.PromAuthPass
+		if pass != "" && !store.IsMaskedProxyPlaceholder(pass) {
+			if pass != cfg.PromAuthPass {
+				promConfigChanged = true
+			}
+			cfg.PromAuthPass = pass
+		}
+	}
+	if req.CustomMetrics != nil {
+		if len(*req.CustomMetrics) > store.MaxPromCustomMetrics {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "at most 6 custom_metrics are supported per host"})
+			return
+		}
+		cfg.CustomMetrics = store.NormalizeCustomMetrics(*req.CustomMetrics)
+		promConfigChanged = true
+	}
 
 	updated, err := h.store.UpdateHostSettings(r.Context(), id, name, tags, cfg)
 	if err != nil {
@@ -486,12 +612,12 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = h.store.DeleteRouterSnapshot(r.Context(), id)
 	} else if nowProm {
-		if !wasProm {
+		if !wasProm && (cfg.PromKind == "" || cfg.PromKind == "router") {
 			if err := h.store.EnsureDefaultRouterAlertRules(r.Context()); err != nil {
 				h.logger.Warn("seed default router alert rules failed", "err", err)
 			}
 		}
-		if (urlChanged || proxyChanged || !wasProm) && h.promScraper != nil {
+		if (urlChanged || proxyChanged || promConfigChanged || !wasProm) && h.promScraper != nil {
 			h.promScraper.ResetHost(id)
 			go func(hid string) {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -627,6 +753,76 @@ func (h *Handler) HandleTestPull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// HandleTestScrape serves POST /api/v1/hosts/test-scrape for live Prometheus connectivity & auto-detection preview.
+func (h *Handler) HandleTestScrape(w http.ResponseWriter, r *http.Request) {
+	if h.promScraper == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "prometheus scraper not initialized"})
+		return
+	}
+	var req struct {
+		HostID          string `json:"host_id"`
+		ScrapeURL       string `json:"scrape_url"`
+		ProxyURL        string `json:"proxy_url"`
+		UseDefaultProxy bool   `json:"use_default_proxy"`
+		TimeoutSec      int    `json:"timeout_sec"`
+		PromAuthType    string `json:"prom_auth_type"`
+		PromAuthToken   string `json:"prom_auth_token"`
+		PromAuthUser    string `json:"prom_auth_user"`
+		PromAuthPass    string `json:"prom_auth_pass"`
+		PromInsecureTLS bool   `json:"prom_insecure_tls"`
+		RouterRole      string `json:"router_role"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	authType := strings.ToLower(strings.TrimSpace(req.PromAuthType))
+	authToken := strings.TrimSpace(req.PromAuthToken)
+	authUser := strings.TrimSpace(req.PromAuthUser)
+	authPass := req.PromAuthPass
+
+	if hid := strings.TrimSpace(req.HostID); hid != "" {
+		existing, err := h.store.GetHostByID(r.Context(), hid)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "host not found"})
+			return
+		}
+		if proxyURL == "" || store.IsMaskedProxyPlaceholder(proxyURL) {
+			proxyURL = existing.Config.ProxyURL
+		}
+		if authType == "" {
+			authType = existing.Config.PromAuthType
+		}
+		if authType == "bearer" && (authToken == "" || store.IsMaskedProxyPlaceholder(authToken)) {
+			authToken = existing.Config.PromAuthToken
+		}
+		if authType == "basic" {
+			if authUser == "" {
+				authUser = existing.Config.PromAuthUser
+			}
+			if authPass == "" || store.IsMaskedProxyPlaceholder(authPass) {
+				authPass = existing.Config.PromAuthPass
+			}
+		}
+	}
+
+	res := h.promScraper.TestScrape(r.Context(), promscrape.TestScrapeRequest{
+		ScrapeURL:       req.ScrapeURL,
+		ProxyURL:        proxyURL,
+		UseDefaultProxy: req.UseDefaultProxy,
+		TimeoutSec:      req.TimeoutSec,
+		PromAuthType:    authType,
+		PromAuthToken:   authToken,
+		PromAuthUser:    authUser,
+		PromAuthPass:    authPass,
+		PromInsecureTLS: req.PromInsecureTLS,
+		RouterRole:      req.RouterRole,
+	})
+	writeJSON(w, http.StatusOK, res)
+}
+
 // HandleRotateToken serves POST /api/v1/hosts/{id}/rotate-token.
 func (h *Handler) HandleRotateToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -677,7 +873,8 @@ func extractPortFromURL(raw string) string {
 // HandleMetrics serves GET /api/v1/hosts/{id}/metrics.
 func (h *Handler) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := h.store.GetHostByID(r.Context(), id); err != nil {
+	hostObj, err := h.store.GetHostByID(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "host not found"})
 			return
@@ -710,6 +907,11 @@ func (h *Handler) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if rPts, err := h.store.QueryRouterSeries(r.Context(), id, fromTS, toTS); err == nil && len(rPts) > 0 {
 		resp["router_points"] = rPts
+	}
+	if hostObj.Config.IsPrometheusPull() && len(hostObj.Config.CustomMetrics) > 0 {
+		if cSeries, err := h.store.QueryPromCustomSeries(r.Context(), id, hostObj.Config.CustomMetrics, fromTS, toTS); err == nil {
+			resp["custom_series"] = cSeries
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

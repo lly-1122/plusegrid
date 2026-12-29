@@ -13,15 +13,110 @@ export interface AuthMeResponse {
   };
 }
 
+export type HostSourceType = '' | 'agent' | 'agent_pull' | 'prometheus';
+export type PromKind = '' | 'auto' | 'node' | 'router' | 'app';
+export type PromAuthType = '' | 'none' | 'bearer' | 'basic';
+
+export interface PromCustomMetricSpec {
+  key?: string;
+  metric: string;
+  label_match?: Record<string, string>;
+  display_name?: string;
+  unit?: string;
+  kind?: 'gauge' | 'counter';
+}
+
+export interface PromCustomPoint {
+  ts: number;
+  value: number;
+}
+
+export interface PromCustomSeries {
+  key: string;
+  metric: string;
+  display_name: string;
+  unit: string;
+  kind: 'gauge' | 'counter' | string;
+  points: PromCustomPoint[];
+}
+
+export interface DiscoveredPromMetric {
+  name: string;
+  help?: string;
+  type?: string;
+  suggested_kind: 'gauge' | 'counter';
+  sample_count: number;
+  sample_value: number;
+  sample_labels?: Record<string, string>;
+}
+
+export interface TestScrapeResult {
+  ok: boolean;
+  status_code?: number;
+  latency_ms: number;
+  detected_prom_kind?: 'node' | 'router' | 'app' | string;
+  detected_role?: 'gateway' | 'ap' | 'generic' | string;
+  sample_count: number;
+  metric_count: number;
+  hostname?: string;
+  platform?: string;
+  metrics?: DiscoveredPromMetric[];
+  error?: string;
+}
+
+export interface TestPullResult {
+  ok: boolean;
+  latency_ms: number;
+  hostname?: string;
+  os?: string;
+  arch?: string;
+  agent_version?: string;
+  db_detected?: boolean;
+  db_engine?: string;
+  error?: string;
+}
+
 export interface HostConfig {
   interval_sec: number;
   docker_enabled: boolean;
   log_paths?: string[];
-  source_type?: '' | 'agent' | 'prometheus';
+  source_type?: HostSourceType;
   scrape_url?: string;
+  pull_url?: string;
   scrape_timeout?: number;
+  proxy_display?: string;
+  proxy_scheme?: string;
+  has_proxy?: boolean;
+  has_proxy_auth?: boolean;
+  use_default_proxy?: boolean;
   wan_interface?: string;
   router_role?: '' | 'gateway' | 'ap' | 'generic';
+  prom_kind?: PromKind;
+  prom_auth_type?: PromAuthType;
+  prom_auth_user?: string;
+  has_prom_auth?: boolean;
+  prom_insecure_tls?: boolean;
+  custom_metrics?: PromCustomMetricSpec[];
+}
+
+export interface RouterConntrackHost {
+  mac: string;
+  ip: string;
+  name: string;
+  entries: number;
+  unreplied: number;
+}
+
+export interface RouterConntrackRecord {
+  host_id: string;
+  dev_key: string;
+  mac: string;
+  ip: string;
+  name: string;
+  peak_entries: number;
+  peak_ts: number;
+  unreplied_at_peak: number;
+  updated_at: number;
 }
 
 export interface RouterSummary {
@@ -35,6 +130,7 @@ export interface RouterSummary {
   mem_avail_bytes: number;
   conntrack_entries: number;
   conntrack_limit: number;
+  conntrack_top?: RouterConntrackHost;
   has_campus_guards: boolean;
   guards_ok: boolean;
   ua3f_up: number;
@@ -114,6 +210,8 @@ export interface RouterSnapshotPayload {
   devices?: RouterDeviceTraffic[];
   wifi_radios?: RouterWifiRadio[];
   wifi_stations?: RouterWifiStation[];
+  conntrack_lan_total?: number;
+  conntrack_hosts?: RouterConntrackHost[];
 }
 
 export interface RouterSnapshot {
@@ -223,6 +321,8 @@ export interface FleetSummary {
 export interface HostsListResponse {
   summary: FleetSummary;
   hosts: HostOverview[];
+  default_proxy_configured?: boolean;
+  default_proxy_display?: string;
 }
 
 export interface CreateHostResponse {
@@ -231,6 +331,7 @@ export interface CreateHostResponse {
   install_command: string;
   binary_command: string;
   powershell_command: string;
+  pull_command?: string;
 }
 
 export interface SeriesPoint {
@@ -271,6 +372,7 @@ export interface HostMetricsResponse {
   points: SeriesPoint[];
   stats: SeriesStats;
   router_points?: RouterMetricPoint[];
+  custom_series?: PromCustomSeries[];
 }
 
 export interface ContainerMetric {
@@ -296,6 +398,7 @@ export interface HostDetailResponse {
   host: HostOverview;
   containers: ContainerMetric[];
   router_snapshot?: RouterSnapshot;
+  conntrack_records?: RouterConntrackRecord[];
 }
 
 export interface ContainerMetricsResponse {

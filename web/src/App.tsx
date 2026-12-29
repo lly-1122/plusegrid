@@ -13,6 +13,7 @@ import type {
   MonitorsSummary,
   Silence,
 } from './types/monitor';
+import { isNetworkDeviceHost } from './utils/hostKind';
 
 const OverviewPage = lazy(() =>
   import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage })),
@@ -90,7 +91,7 @@ const EMPTY_INCIDENT_SUMMARY: IncidentSummary = {
 };
 
 function isNetworkDevice(h: HostOverview): boolean {
-  return h.config.source_type === 'prometheus';
+  return isNetworkDeviceHost(h);
 }
 
 function computeServerSummary(list: HostOverview[]): FleetSummary {
@@ -173,7 +174,8 @@ export function App() {
   const [hosts, setHosts] = useState<HostOverview[]>([]);
   const [hostsLoading, setHostsLoading] = useState(true);
   const [showAddHost, setShowAddHost] = useState(false);
-  const [addHostMode, setAddHostMode] = useState<'agent' | 'prometheus'>('agent');
+  const [addHostMode, setAddHostMode] = useState<'agent' | 'agent_pull' | 'prometheus'>('agent');
+  const [addHostPromKind, setAddHostPromKind] = useState<'' | 'auto' | 'node' | 'router' | 'app'>('auto');
   const [showExportReport, setShowExportReport] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
 
@@ -385,8 +387,12 @@ export function App() {
     }
   };
 
-  const openAddHost = (mode: 'agent' | 'prometheus') => {
+  const openAddHost = (
+    mode: 'agent' | 'agent_pull' | 'prometheus',
+    promKind: '' | 'auto' | 'node' | 'router' | 'app' = mode === 'prometheus' ? 'router' : 'auto',
+  ) => {
     setAddHostMode(mode);
+    setAddHostPromKind(promKind);
     setShowAddHost(true);
   };
 
@@ -740,6 +746,7 @@ export function App() {
         {showAddHost && (
           <AddHostModal
             defaultMode={addHostMode}
+            defaultPromKind={addHostPromKind}
             onClose={() => setShowAddHost(false)}
             onCreated={fetchHosts}
           />

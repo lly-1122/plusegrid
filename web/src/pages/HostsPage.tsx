@@ -31,6 +31,7 @@ import {
 import { useI18n } from '../i18n';
 import { localizeIncidentText } from '../i18n/incidentText';
 import type { FleetSummary, HostOverview, Incident } from '../types/monitor';
+import { isPromAppHost, isPromNodeHost } from '../utils/hostKind';
 
 interface HostsPageProps {
   summary: FleetSummary;
@@ -65,9 +66,38 @@ export function HostsPage({
   const effectiveView = isMobile ? 'cards' : viewMode;
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'warning' | 'offline'>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | 'server' | 'app'>('all');
   const [sortKey, setSortKey] = useState<SortKey>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [settingsHost, setSettingsHost] = useState<HostOverview | null>(null);
+
+  const appCount = useMemo(() => hosts.filter((h) => isPromAppHost(h)).length, [hosts]);
+  const serverCount = hosts.length - appCount;
+
+  const renderSourceBadge = (h: HostOverview) => {
+    if (h.config.source_type === 'agent_pull') {
+      return (
+        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--pg-info-soft)] text-[var(--pg-info)] border border-[var(--pg-info-border)] shrink-0 whitespace-nowrap">
+          {t('hosts.sourcePull')}
+        </span>
+      );
+    }
+    if (isPromAppHost(h)) {
+      return (
+        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] border border-[var(--pg-accent-border)] shrink-0 whitespace-nowrap">
+          {t('hosts.sourceApp')}
+        </span>
+      );
+    }
+    if (isPromNodeHost(h)) {
+      return (
+        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--pg-surface-elevated)] text-[var(--pg-text-secondary)] border border-[var(--pg-border-subtle)] shrink-0 whitespace-nowrap">
+          {t('hosts.sourceNode')}
+        </span>
+      );
+    }
+    return null;
+  };
 
   const quickMute = async (h: HostOverview, minutes: number) => {
     await api.createSilence({
@@ -156,6 +186,8 @@ export function HostsPage({
       if (statusFilter === 'online' && h.status !== 'online') return false;
       if (statusFilter === 'offline' && h.status === 'online') return false;
       if (statusFilter === 'warning' && h.health !== 'warning') return false;
+      if (kindFilter === 'app' && !isPromAppHost(h)) return false;
+      if (kindFilter === 'server' && isPromAppHost(h)) return false;
       if (!q) return true;
       return (
         h.name.toLowerCase().includes(q) ||
@@ -186,7 +218,7 @@ export function HostsPage({
         }
       }
     });
-  }, [hosts, search, statusFilter, sortKey, sortDir]);
+  }, [hosts, search, statusFilter, kindFilter, sortKey, sortDir]);
 
   const fleetState =
     summary.total === 0
@@ -263,6 +295,18 @@ export function HostsPage({
               { value: 'offline', label: `${t('hosts.filterOffline')} (${summary.offline + summary.pending})` },
             ]}
           />
+          {appCount > 0 && (
+            <Segmented
+              size="md"
+              value={kindFilter}
+              onChange={setKindFilter}
+              options={[
+                { value: 'all', label: `${t('hosts.kindAll')} (${hosts.length})` },
+                { value: 'server', label: `${t('hosts.kindServer')} (${serverCount})` },
+                { value: 'app', label: `${t('hosts.kindApp')} (${appCount})` },
+              ]}
+            />
+          )}
         </>
       }
       right={
@@ -441,6 +485,8 @@ export function HostsPage({
               <tbody className="divide-y divide-[var(--pg-border-subtle)] text-xs">
                 {filteredHosts.map((h) => {
                   const isOffline = h.status !== 'online';
+                  const isApp = isPromAppHost(h);
+                  const customCount = h.config.custom_metrics?.length ?? 0;
                   return (
                     <tr
                       key={h.id}
@@ -448,11 +494,12 @@ export function HostsPage({
                       className="cursor-pointer hover:bg-[var(--pg-surface-hover)] transition-colors duration-150"
                     >
                       <td className="py-3.5 pl-4 pr-2">
-                        <div className="flex items-center gap-2 min-w-[148px] max-w-[215px]">
+                        <div className="flex items-center gap-2 min-w-[148px] max-w-[240px]">
                           <StatusDot status={h.status} health={h.health} />
                           <div className="min-w-0">
                             <div className="font-semibold text-[13px] text-[var(--pg-text)] truncate flex items-center gap-1.5">
                               <span className={`truncate ${isOffline ? 'text-[var(--pg-text-secondary)]' : ''}`}>{h.name}</span>
+                              {renderSourceBadge(h)}
                               {renderHostAlertPill(h.id)}
                               {h.tags.slice(0, 1).map((tag) => (
                                 <span
@@ -489,23 +536,38 @@ export function HostsPage({
 
                       <td className="py-3.5 px-2">
                         {h.latest ? (
-                          <MetricBar
-                            value={h.latest.mem_pct}
-                            sublabel={
-                              h.latest.mem_total_bytes
-                                ? formatBytes(h.latest.mem_used_bytes, 1)
-                                : undefined
-                            }
-                            compact
-                            muted={isOffline}
-                          />
+                          isApp && h.latest.mem_total_bytes === 0 ? (
+                            <div className="tabular-nums text-[11px]">
+                              <div className="font-medium text-[var(--pg-text)]">
+                                {h.latest.mem_used_bytes > 0 ? formatBytes(h.latest.mem_used_bytes, 1) : '—'}
+                              </div>
+                              <div className="text-[10px] text-[var(--pg-text-muted)]">
+                                {t('hosts.appRssLabel')}
+                              </div>
+                            </div>
+                          ) : (
+                            <MetricBar
+                              value={h.latest.mem_pct}
+                              sublabel={
+                                h.latest.mem_total_bytes
+                                  ? formatBytes(h.latest.mem_used_bytes, 1)
+                                  : undefined
+                              }
+                              compact
+                              muted={isOffline}
+                            />
+                          )
                         ) : (
                           <span className="text-[var(--pg-text-muted)]">—</span>
                         )}
                       </td>
 
                       <td className="py-3.5 px-2">
-                        {h.latest && h.latest.disk_total_bytes > 0 ? (
+                        {isApp && customCount > 0 ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-[var(--pg-accent-soft)] text-[var(--pg-accent)] text-[11px] font-medium whitespace-nowrap tabular-nums">
+                            {t('hosts.appMetricsCount', { n: customCount })}
+                          </span>
+                        ) : h.latest && h.latest.disk_total_bytes > 0 ? (
                           <MetricBar
                             value={h.latest.disk_pct}
                             warnAt={80}
@@ -613,6 +675,7 @@ export function HostsPage({
                           <span className={isOffline ? 'text-[var(--pg-text-secondary)]' : 'text-[var(--pg-text)]'}>
                             {h.name}
                           </span>
+                          {renderSourceBadge(h)}
                           {renderHostAlertPill(h.id)}
                           {h.tags.slice(0, 2).map((tag) => (
                             <span

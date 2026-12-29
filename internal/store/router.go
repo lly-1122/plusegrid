@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -76,13 +77,15 @@ type RouterWifiStation struct {
 
 // RouterSnapshotPayload is persisted inside router_latest_snapshot.snapshot_json.
 type RouterSnapshotPayload struct {
-	WanInterface string                `json:"wan_interface,omitempty"`
-	TempC        float64               `json:"temp_c,omitempty"`
-	Cores        []RouterCoreCPU       `json:"cores,omitempty"`
-	CampusGuards *RouterCampusGuards   `json:"campus_guards,omitempty"`
-	Devices      []RouterDeviceTraffic `json:"devices,omitempty"`
-	WifiRadios   []RouterWifiRadio     `json:"wifi_radios,omitempty"`
-	WifiStations []RouterWifiStation   `json:"wifi_stations,omitempty"`
+	WanInterface      string                `json:"wan_interface,omitempty"`
+	TempC             float64               `json:"temp_c,omitempty"`
+	Cores             []RouterCoreCPU       `json:"cores,omitempty"`
+	CampusGuards      *RouterCampusGuards   `json:"campus_guards,omitempty"`
+	Devices           []RouterDeviceTraffic `json:"devices,omitempty"`
+	WifiRadios        []RouterWifiRadio     `json:"wifi_radios,omitempty"`
+	WifiStations      []RouterWifiStation   `json:"wifi_stations,omitempty"`
+	ConntrackLANTotal int                   `json:"conntrack_lan_total,omitempty"`
+	ConntrackHosts    []RouterConntrackHost `json:"conntrack_hosts,omitempty"`
 }
 
 // RouterSnapshot represents the latest scraped Prometheus/router snapshot for a host.
@@ -121,6 +124,17 @@ func (rs *RouterSnapshot) ToSummary() *RouterSummary {
 			guardsOK = false
 		}
 	}
+	var ctTop *RouterConntrackHost
+	for i := range rs.Payload.ConntrackHosts {
+		h := rs.Payload.ConntrackHosts[i]
+		if h.MAC == "_other" || h.Entries <= 0 {
+			continue
+		}
+		if ctTop == nil || h.Entries > ctTop.Entries {
+			cp := h
+			ctTop = &cp
+		}
+	}
 	return &RouterSummary{
 		TS:               rs.TS,
 		Role:             rs.Role,
@@ -132,6 +146,7 @@ func (rs *RouterSnapshot) ToSummary() *RouterSummary {
 		MemAvailBytes:    rs.MemAvailBytes,
 		ConntrackEntries: rs.ConntrackEntries,
 		ConntrackLimit:   rs.ConntrackLimit,
+		ConntrackTop:     ctTop,
 		HasCampusGuards:  rs.HasCampusGuards,
 		GuardsOK:         guardsOK,
 		UA3FUp:           rs.UA3FUp,
@@ -268,7 +283,65 @@ func (s *Store) UpsertRouterSnapshot(ctx context.Context, snap RouterSnapshot, p
 		}
 	}
 
+	if len(snap.Payload.ConntrackHosts) > 0 {
+		for _, ch := range snap.Payload.ConntrackHosts {
+			if ch.MAC == "_other" || ch.Entries <= 0 {
+				continue
+			}
+			devKey := strings.ToLower(strings.TrimSpace(ch.MAC))
+			if devKey == "" {
+				devKey = strings.ToLower(strings.TrimSpace(ch.IP))
+			}
+			if devKey == "" {
+				continue
+			}
+			if _, err = tx.ExecContext(ctx, `
+				INSERT INTO router_conntrack_records (
+					host_id, dev_key, mac, ip, name, peak_entries, peak_ts, unreplied_at_peak, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(host_id, dev_key) DO UPDATE SET
+					mac = excluded.mac,
+					ip = excluded.ip,
+					name = excluded.name,
+					peak_entries = excluded.peak_entries,
+					peak_ts = excluded.peak_ts,
+					unreplied_at_peak = excluded.unreplied_at_peak,
+					updated_at = excluded.updated_at
+				WHERE excluded.peak_entries > router_conntrack_records.peak_entries
+			`, snap.HostID, devKey, ch.MAC, ch.IP, ch.Name, ch.Entries, snap.TS, ch.Unreplied, snap.TS); err != nil {
+				return err
+			}
+		}
+	}
+
 	return tx.Commit()
+}
+
+// ListRouterConntrackRecords returns all-time peak conntrack records per LAN device for a host, sorted descending.
+func (s *Store) ListRouterConntrackRecords(ctx context.Context, hostID string) ([]RouterConntrackRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT host_id, dev_key, mac, ip, name, peak_entries, peak_ts, unreplied_at_peak, updated_at
+		FROM router_conntrack_records
+		WHERE host_id = ?
+		ORDER BY peak_entries DESC, peak_ts DESC
+	`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]RouterConntrackRecord, 0, 16)
+	for rows.Next() {
+		var r RouterConntrackRecord
+		if err := rows.Scan(
+			&r.HostID, &r.DevKey, &r.MAC, &r.IP, &r.Name,
+			&r.PeakEntries, &r.PeakTS, &r.UnrepliedAtPeak, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // UpdateRouterScrapeError records the latest scrape failure message without clobbering prior telemetry gauges.

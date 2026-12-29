@@ -2,6 +2,7 @@ package promscrape
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -124,33 +127,51 @@ func (s *Scheduler) clientForHost(cfg store.HostConfig) (*http.Client, error) {
 	if proxyURL == "" && cfg.UseDefaultProxy {
 		proxyURL = s.defaultProxyURL
 	}
-	if proxyURL == "" {
+	if proxyURL == "" && !cfg.PromInsecureTLS {
 		return s.client, nil
 	}
+	cacheKey := proxyURL + "|tls:" + strconv.FormatBool(cfg.PromInsecureTLS)
 	s.mu.Lock()
-	if cl, ok := s.proxyClients[proxyURL]; ok {
+	if cl, ok := s.proxyClients[cacheKey]; ok {
 		s.mu.Unlock()
 		return cl, nil
 	}
 	s.mu.Unlock()
 
-	dialFn, err := monitor.NewProxyDialer(proxyURL, &net.Dialer{Timeout: 10 * time.Second})
-	if err != nil {
-		return nil, err
+	tr := &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     60 * time.Second,
 	}
-	cl := &http.Client{
-		Transport: &http.Transport{
-			Proxy:               nil,
-			DialContext:         dialFn,
-			MaxIdleConns:        8,
-			MaxIdleConnsPerHost: 2,
-			IdleConnTimeout:     60 * time.Second,
-		},
+	if proxyURL != "" {
+		dialFn, err := monitor.NewProxyDialer(proxyURL, &net.Dialer{Timeout: 10 * time.Second})
+		if err != nil {
+			return nil, err
+		}
+		tr.DialContext = dialFn
 	}
+	if cfg.PromInsecureTLS {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit opt-in for internal self-signed HTTPS /metrics
+	}
+	cl := &http.Client{Transport: tr}
 	s.mu.Lock()
-	s.proxyClients[proxyURL] = cl
+	s.proxyClients[cacheKey] = cl
 	s.mu.Unlock()
 	return cl, nil
+}
+
+func applyPromAuth(req *http.Request, cfg store.HostConfig) {
+	switch strings.ToLower(strings.TrimSpace(cfg.PromAuthType)) {
+	case "bearer":
+		if tok := strings.TrimSpace(cfg.PromAuthToken); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	case "basic":
+		if cfg.PromAuthUser != "" || cfg.PromAuthPass != "" {
+			req.SetBasicAuth(cfg.PromAuthUser, cfg.PromAuthPass)
+		}
+	}
 }
 
 func (s *Scheduler) hostMutex(hostID string) *sync.Mutex {
@@ -339,6 +360,7 @@ func (s *Scheduler) scrapeHost(ctx context.Context, h store.Host) (ConvertResult
 	}
 	req.Header.Set("Accept", "text/plain; version=0.0.4; charset=utf-8, */*;q=0.1")
 	req.Header.Set("User-Agent", "PulseGrid-PromScrape/1.0")
+	applyPromAuth(req, h.Config)
 
 	httpClient, err := s.clientForHost(h.Config)
 	if err != nil {
@@ -375,7 +397,17 @@ func (s *Scheduler) scrapeHost(ctx context.Context, h store.Host) (ConvertResult
 	nowUnix := now.Unix()
 	res := s.tracker.ConvertAt(h, ms, now, scrapeMS)
 
-	if res.HasRateDelta && res.HostPoint != nil {
+	// Auto-lock prom_kind once detected if the user chose "auto" mode.
+	if strings.EqualFold(strings.TrimSpace(h.Config.PromKind), "auto") && res.DetectedPromKind != "" {
+		if err := s.store.UpdateHostPromKind(ctx, h.ID, res.DetectedPromKind); err != nil {
+			s.logger.Warn("auto-update prom_kind failed", "host_id", h.ID, "err", err)
+		}
+		if res.DetectedPromKind == "router" {
+			_ = s.store.EnsureDefaultRouterAlertRules(ctx)
+		}
+	}
+
+	if res.HostPoint != nil {
 		if err := s.store.IngestHostBatch(ctx, h.ID, res.Meta, []store.HostMetricPoint{*res.HostPoint}, nil, false); err != nil {
 			return res, err
 		}
@@ -383,6 +415,12 @@ func (s *Scheduler) scrapeHost(ctx context.Context, h store.Host) (ConvertResult
 		// First scrape or post-reboot baseline: bring host online and update metadata without writing a rate spike.
 		if err := s.store.TouchHostHeartbeat(ctx, h.ID, "prom-pull", res.Meta, nowUnix); err != nil {
 			return res, err
+		}
+	}
+
+	if len(res.CustomValues) > 0 {
+		if err := s.store.InsertPromCustomMetrics(ctx, h.ID, nowUnix, res.CustomValues); err != nil {
+			s.logger.Warn("insert custom prom metrics failed", "host_id", h.ID, "err", err)
 		}
 	}
 
@@ -394,4 +432,202 @@ func (s *Scheduler) scrapeHost(ctx context.Context, h store.Host) (ConvertResult
 		s.onHostUpdated(h.ID)
 	}
 	return res, nil
+}
+
+// TestScrapeRequest describes a live non-persisted test scrape against a Prometheus /metrics endpoint.
+type TestScrapeRequest struct {
+	ScrapeURL       string
+	ProxyURL        string
+	UseDefaultProxy bool
+	TimeoutSec      int
+	PromAuthType    string
+	PromAuthToken   string
+	PromAuthUser    string
+	PromAuthPass    string
+	PromInsecureTLS bool
+	RouterRole      string
+}
+
+// DiscoveredMetric represents a metric family candidate returned by TestScrape for user selection.
+type DiscoveredMetric struct {
+	Name          string            `json:"name"`
+	Help          string            `json:"help,omitempty"`
+	Type          string            `json:"type,omitempty"`           // gauge | counter | histogram | summary | untyped
+	SuggestedKind string            `json:"suggested_kind"`           // gauge | counter
+	SampleCount   int               `json:"sample_count"`
+	SampleValue   float64           `json:"sample_value"`
+	SampleLabels  map[string]string `json:"sample_labels,omitempty"`
+}
+
+// TestScrapeResult summarizes live connectivity, profile detection, and discovered metrics.
+type TestScrapeResult struct {
+	OK               bool               `json:"ok"`
+	StatusCode       int                `json:"status_code,omitempty"`
+	LatencyMS        int64              `json:"latency_ms"`
+	DetectedPromKind string             `json:"detected_prom_kind,omitempty"` // node | router | app
+	DetectedRole     string             `json:"detected_role,omitempty"`      // gateway | ap | generic
+	SampleCount      int                `json:"sample_count"`
+	MetricCount      int                `json:"metric_count"`
+	Hostname         string             `json:"hostname,omitempty"`
+	Platform         string             `json:"platform,omitempty"`
+	Metrics          []DiscoveredMetric `json:"metrics,omitempty"`
+	Error            string             `json:"error,omitempty"`
+}
+
+// TestScrape executes a one-shot scrape against a Prometheus endpoint without persisting anything to SQLite.
+func (s *Scheduler) TestScrape(ctx context.Context, req TestScrapeRequest) TestScrapeResult {
+	validURL, err := ValidateScrapeURL(req.ScrapeURL)
+	if err != nil {
+		return TestScrapeResult{OK: false, Error: err.Error()}
+	}
+	if err := monitor.ValidateProxyURL(strings.TrimSpace(req.ProxyURL)); err != nil {
+		return TestScrapeResult{OK: false, Error: err.Error()}
+	}
+
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = defaultTimeoutSec
+	}
+	if timeoutSec > 30 {
+		timeoutSec = 30
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	cfg := store.HostConfig{
+		SourceType:      "prometheus",
+		ScrapeURL:       validURL,
+		ProxyURL:        strings.TrimSpace(req.ProxyURL),
+		UseDefaultProxy: req.UseDefaultProxy,
+		PromAuthType:    strings.ToLower(strings.TrimSpace(req.PromAuthType)),
+		PromAuthToken:   req.PromAuthToken,
+		PromAuthUser:    req.PromAuthUser,
+		PromAuthPass:    req.PromAuthPass,
+		PromInsecureTLS: req.PromInsecureTLS,
+		RouterRole:      strings.ToLower(strings.TrimSpace(req.RouterRole)),
+	}
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, validURL, nil)
+	if err != nil {
+		return TestScrapeResult{OK: false, Error: err.Error()}
+	}
+	httpReq.Header.Set("Accept", "text/plain; version=0.0.4; charset=utf-8, */*;q=0.1")
+	httpReq.Header.Set("User-Agent", "PulseGrid-PromScrape/1.0")
+	applyPromAuth(httpReq, cfg)
+
+	cl, err := s.clientForHost(cfg)
+	if err != nil {
+		return TestScrapeResult{OK: false, Error: err.Error()}
+	}
+
+	start := time.Now()
+	resp, err := cl.Do(httpReq)
+	latencyMS := time.Since(start).Milliseconds()
+	if err != nil {
+		return TestScrapeResult{OK: false, LatencyMS: latencyMS, Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return TestScrapeResult{
+			OK:         false,
+			StatusCode: resp.StatusCode,
+			LatencyMS:  latencyMS,
+			Error:      fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
+		}
+	}
+
+	ms, err := ParseText(io.LimitReader(resp.Body, maxMetricsBodyBytes))
+	latencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		return TestScrapeResult{OK: false, StatusCode: resp.StatusCode, LatencyMS: latencyMS, Error: err.Error()}
+	}
+	if ms.Total == 0 {
+		return TestScrapeResult{OK: false, StatusCode: resp.StatusCode, LatencyMS: latencyMS, Error: "empty metrics response"}
+	}
+
+	detectedKind := DetectPromKind(ms, cfg.RouterRole)
+	detectedRole := "generic"
+	if detectedKind == "router" {
+		if cfg.RouterRole == "gateway" || cfg.RouterRole == "ap" {
+			detectedRole = cfg.RouterRole
+		} else if _, ok := ms.First("campus_ua3f_up"); ok {
+			detectedRole = "gateway"
+		} else if _, ok := ms.First("campus_ttl_hl_128_ok"); ok {
+			detectedRole = "gateway"
+		} else if len(ms.Samples("wifi_radio_up")) > 0 {
+			detectedRole = "ap"
+		}
+	}
+
+	meta := buildHostMeta(store.Host{Config: cfg}, ms, 0, 0, 0, detectedRole, detectedKind)
+	metrics := buildDiscoveredMetrics(ms, 200)
+
+	return TestScrapeResult{
+		OK:               true,
+		StatusCode:       resp.StatusCode,
+		LatencyMS:        latencyMS,
+		DetectedPromKind: detectedKind,
+		DetectedRole:     detectedRole,
+		SampleCount:      ms.Total,
+		MetricCount:      len(ms.ByName),
+		Hostname:         meta.Hostname,
+		Platform:         meta.Platform,
+		Metrics:          metrics,
+	}
+}
+
+func buildDiscoveredMetrics(ms *MetricSet, limit int) []DiscoveredMetric {
+	if ms == nil || len(ms.ByName) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(ms.ByName))
+	for name := range ms.ByName {
+		// Skip noisy histogram _bucket series from top-level picker unless user specifically searches/types them
+		if strings.HasSuffix(name, "_bucket") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]DiscoveredMetric, 0, minInt(len(names), limit))
+	for _, name := range names {
+		samples := ms.ByName[name]
+		if len(samples) == 0 {
+			continue
+		}
+		typ := ms.Type[name]
+		suggested := "gauge"
+		if typ == "counter" || strings.HasSuffix(name, "_total") {
+			suggested = "counter"
+		}
+		var sampleLabels map[string]string
+		if len(samples[0].Labels) > 0 {
+			sampleLabels = make(map[string]string, len(samples[0].Labels))
+			for k, v := range samples[0].Labels {
+				sampleLabels[k] = v
+			}
+		}
+		out = append(out, DiscoveredMetric{
+			Name:          name,
+			Help:          ms.Help[name],
+			Type:          typ,
+			SuggestedKind: suggested,
+			SampleCount:   len(samples),
+			SampleValue:   samples[0].Value,
+			SampleLabels:  sampleLabels,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

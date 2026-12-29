@@ -678,6 +678,7 @@ func (s *Store) RunRetentionCleanup(ctx context.Context, now time.Time, policy R
 		{`DELETE FROM container_metrics WHERE ts < ?`, nowUnix - int64(policy.ContainerDays)*86400},
 		{`DELETE FROM monitor_results WHERE ts < ?`, nowUnix - int64(probeDays)*86400},
 		{`DELETE FROM db_param_changes WHERE ts < ?`, nowUnix - int64(incidentDays)*86400},
+		{`DELETE FROM prom_custom_metrics_raw WHERE ts < ?`, nowUnix - int64(policy.ContainerDays)*86400},
 		{`DELETE FROM incidents WHERE status = 'resolved' AND resolved_at > 0 AND resolved_at < ?`, nowUnix - int64(incidentDays)*86400},
 		{`DELETE FROM silences WHERE ends_at < ?`, nowUnix - 7*86400},
 		{`DELETE FROM sessions WHERE expires_at < ?`, nowUnix},

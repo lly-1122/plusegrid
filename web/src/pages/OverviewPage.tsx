@@ -166,6 +166,8 @@ export function OverviewPage({
     let guardTotal = 0;
     let ctEntries = 0;
     let ctLimit = 0;
+    let ctGatewayId: string | null = null;
+    let ctTop: NonNullable<HostOverview['router']>['conntrack_top'] | null = null;
     let wifiClients = 0;
     let hasWifi = false;
     let gwRx = 0;
@@ -192,6 +194,8 @@ export function OverviewPage({
       if (r.conntrack_limit > 0 && r.conntrack_entries >= ctEntries) {
         ctEntries = r.conntrack_entries;
         ctLimit = r.conntrack_limit;
+        ctGatewayId = d.id;
+        ctTop = r.conntrack_top ?? null;
       }
       if (r.role === 'ap' || r.wifi_radio_up >= 0) {
         hasWifi = true;
@@ -207,6 +211,8 @@ export function OverviewPage({
       guardTotal,
       ctEntries,
       ctLimit,
+      ctGatewayId,
+      ctTop,
       wifiClients,
       hasWifi,
       gwRx,
@@ -1267,6 +1273,22 @@ export function OverviewPage({
                     : '—'}
                 </span>
               </div>
+              {netStats.ctTop && netStats.ctTop.entries > 0 && (
+                <button
+                  type="button"
+                  onClick={() => netStats.ctGatewayId && onSelectNetwork(netStats.ctGatewayId)}
+                  className="w-full flex items-center justify-between gap-2 text-left rounded-[4px] hover:text-[var(--pg-text)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--pg-focus-ring)]"
+                  title={t('overview.res.connTop')}
+                >
+                  <span className="text-[var(--pg-text-muted)] whitespace-nowrap">
+                    {t('overview.res.connTop')}
+                  </span>
+                  <span className="font-medium text-[var(--pg-text)] whitespace-nowrap truncate">
+                    {netStats.ctTop.name || netStats.ctTop.ip || '—'} ·{' '}
+                    {netStats.ctTop.entries.toLocaleString()}
+                  </span>
+                </button>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--pg-text-muted)]">{t('overview.res.cert')}</span>
                 <span
