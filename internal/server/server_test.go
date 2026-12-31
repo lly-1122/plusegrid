@@ -854,7 +854,7 @@ func TestPrometheusHostAPIE2EFlow(t *testing.T) {
 	badRes := authedDo(http.MethodPost, "/api/v1/hosts", map[string]any{
 		"name":        "Bad Router",
 		"source_type": "prometheus",
-		"scrape_url":  "ftp://192.168.1.1/metrics",
+		"scrape_url":  "ftp://192.0.2.1/metrics",
 	})
 	if badRes.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for malformed scrape_url, got %d", badRes.StatusCode)

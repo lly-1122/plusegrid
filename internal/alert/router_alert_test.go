@@ -38,7 +38,7 @@ func TestRouterAlertRulesHighSNR(t *testing.T) {
 		ID:        "h-gw",
 		Name:      "Router A",
 		TokenHash: "tok-gw",
-		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.168.1.1:9100/metrics", IntervalSec: 30},
+		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.0.2.1:9100/metrics", IntervalSec: 30},
 	})
 	if err != nil {
 		t.Fatalf("create gw: %v", err)
@@ -47,7 +47,7 @@ func TestRouterAlertRulesHighSNR(t *testing.T) {
 		ID:        "h-ap",
 		Name:      "AP B",
 		TokenHash: "tok-ap",
-		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.168.1.2:9100/metrics", IntervalSec: 30},
+		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.0.2.2:9100/metrics", IntervalSec: 30},
 	})
 	if err != nil {
 		t.Fatalf("create ap: %v", err)

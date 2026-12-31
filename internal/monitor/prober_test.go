@@ -276,11 +276,11 @@ func TestProbeWithRetriesAbsorbsTransientFailure(t *testing.T) {
 }
 
 func TestSanitizeProbeErrorRedactsCredentials(t *testing.T) {
-	msg := redactURLCredentialsInString(`Get "https://svc.internal": proxyconnect tcp: dial http://admin:TopSecret99@10.0.0.1:3128: connection refused`)
+	msg := redactURLCredentialsInString(`Get "https://svc.example.internal": proxyconnect tcp: dial http://admin:TopSecret99@198.51.100.1:3128: connection refused`)
 	if strings.Contains(msg, "TopSecret99") || strings.Contains(msg, "admin:") {
 		t.Fatalf("credentials not redacted: %s", msg)
 	}
-	if !strings.Contains(msg, "http://***@10.0.0.1:3128") {
+	if !strings.Contains(msg, "http://***@198.51.100.1:3128") {
 		t.Fatalf("expected masked host preserved, got: %s", msg)
 	}
 }

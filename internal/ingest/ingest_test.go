@@ -88,7 +88,7 @@ func TestIngestGzipAndForceHostIDOverride(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/ingest/v1/metrics", bytes.NewReader(gzBody))
 	req.Header.Set("Authorization", "Bearer "+rawTok)
 	req.Header.Set("Content-Encoding", "gzip")
-	req.RemoteAddr = "192.168.1.50:4321"
+	req.RemoteAddr = "192.0.2.50:4321"
 	rec := httptest.NewRecorder()
 
 	gw.HandleMetrics(rec, req)
@@ -121,7 +121,7 @@ func TestIngestGzipBombRejected(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/ingest/v1/metrics", bytes.NewReader(gzBody))
 	req.Header.Set("Authorization", "Bearer "+rawTok)
 	req.Header.Set("Content-Encoding", "gzip")
-	req.RemoteAddr = "192.168.1.51:4321"
+	req.RemoteAddr = "192.0.2.51:4321"
 	rec := httptest.NewRecorder()
 
 	gw.HandleMetrics(rec, req)

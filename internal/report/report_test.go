@@ -153,7 +153,7 @@ func TestRouterHourlyDownsampleAnd30DayReport(t *testing.T) {
 		Config: store.HostConfig{
 			IntervalSec:  30,
 			SourceType:   "prometheus",
-			ScrapeURL:    "http://192.168.1.1:9100/metrics",
+			ScrapeURL:    "http://192.0.2.1:9100/metrics",
 			WanInterface: "eth1",
 			RouterRole:   "gateway",
 		},
@@ -308,11 +308,11 @@ func TestGatewayTrafficBasisNoDoubleCountingAndHTMLPolish(t *testing.T) {
 
 	gw, _ := st.CreateHost(ctx, store.Host{
 		ID: "rtr-gw", Name: "Router A (Main Gateway)", TokenHash: "tok-g",
-		Config: store.HostConfig{IntervalSec: 30, SourceType: "prometheus", ScrapeURL: "http://192.168.1.1:9100/metrics", RouterRole: "gateway"},
+		Config: store.HostConfig{IntervalSec: 30, SourceType: "prometheus", ScrapeURL: "http://192.0.2.1:9100/metrics", RouterRole: "gateway"},
 	})
 	ap, _ := st.CreateHost(ctx, store.Host{
 		ID: "rtr-ap", Name: "360T7 (5G AP)", TokenHash: "tok-a",
-		Config: store.HostConfig{IntervalSec: 30, SourceType: "prometheus", ScrapeURL: "http://192.168.1.2:9100/metrics", RouterRole: "ap"},
+		Config: store.HostConfig{IntervalSec: 30, SourceType: "prometheus", ScrapeURL: "http://192.0.2.2:9100/metrics", RouterRole: "ap"},
 	})
 	srv, _ := st.CreateHost(ctx, store.Host{
 		ID: "h-srv", Name: "ubuntu-01", TokenHash: "tok-s",
@@ -342,8 +342,8 @@ func TestGatewayTrafficBasisNoDoubleCountingAndHTMLPolish(t *testing.T) {
 		HostID: gw.ID, TS: nowUnix - 10, Role: "gateway", HasCampusGuards: true, UA3FUp: 1, TTLHL128OK: 1, Wan6KeepaliveOK: 1, CampusAuthOK: 1,
 		Payload: store.RouterSnapshotPayload{
 			Devices: []store.RouterDeviceTraffic{
-				{Name: "desktop-01", IP: "192.168.1.101", MAC: "aa:bb:cc:dd:ee:01", RxBytesTotal: 15_000_000_000, TxBytesTotal: 1_000_000_000},
-				{Name: "phone-02", IP: "192.168.1.102", MAC: "aa:bb:cc:dd:ee:02", RxBytesTotal: 5_000_000_000, TxBytesTotal: 500_000_000},
+				{Name: "device-01", IP: "192.0.2.101", MAC: "02:00:00:00:00:01", RxBytesTotal: 15_000_000_000, TxBytesTotal: 1_000_000_000},
+				{Name: "device-02", IP: "192.0.2.102", MAC: "02:00:00:00:00:02", RxBytesTotal: 5_000_000_000, TxBytesTotal: 500_000_000},
 			},
 		},
 	}, nil)
@@ -382,7 +382,7 @@ func TestGatewayTrafficBasisNoDoubleCountingAndHTMLPolish(t *testing.T) {
 	if !strings.Contains(hs, "出口总流量（主路由基准）") {
 		t.Fatalf("expected gateway egress basis label in HTML")
 	}
-	if !strings.Contains(hs, "desktop-01") || !strings.Contains(hs, "局域网终端流量排行 Top 2") {
+	if !strings.Contains(hs, "device-01") || !strings.Contains(hs, "局域网终端流量排行 Top 2") {
 		t.Fatalf("expected Top LAN Devices table in Section 4 HTML")
 	}
 

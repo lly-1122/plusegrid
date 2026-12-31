@@ -37,15 +37,15 @@ func TestTokenGenerationAndCompare(t *testing.T) {
 
 func TestClientIPPriority(t *testing.T) {
 	req := httptest.NewRequest("POST", "/ingest/v1/metrics", nil)
-	req.RemoteAddr = "10.0.0.1:4321"
-	req.Header.Set("X-Forwarded-For", "198.51.100.2, 10.0.0.1")
+	req.RemoteAddr = "198.51.100.1:4321"
+	req.Header.Set("X-Forwarded-For", "198.51.100.2, 198.51.100.1")
 	req.Header.Set("X-Real-IP", "198.51.100.3")
 	req.Header.Set("CF-Connecting-IP", "203.0.113.9")
 
 	if got := ClientIP(req, true); got != "203.0.113.9" {
 		t.Fatalf("expected CF-Connecting-IP, got %s", got)
 	}
-	if got := ClientIP(req, false); got != "10.0.0.1" {
+	if got := ClientIP(req, false); got != "198.51.100.1" {
 		t.Fatalf("expected RemoteAddr when untrusted, got %s", got)
 	}
 }

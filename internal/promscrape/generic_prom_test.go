@@ -86,7 +86,7 @@ node_load1 0.45
 		Name: "prod-app-01",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://10.0.0.10:9100/metrics",
+			ScrapeURL:  "http://198.51.100.10:9100/metrics",
 			PromKind:   "node",
 		},
 	}
@@ -171,7 +171,7 @@ process_start_time_seconds 1700010015
 		Name: "api-service",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://10.0.0.20:8080/metrics",
+			ScrapeURL:  "http://198.51.100.20:8080/metrics",
 			PromKind:   "app",
 			CustomMetrics: []store.PromCustomMetricSpec{
 				{Key: "req_get", Metric: "http_requests_total", LabelMatch: map[string]string{"method": "GET"}, DisplayName: "GET QPS", Unit: "req/s", Kind: "counter"},
@@ -315,7 +315,7 @@ node_uname_info{nodename="edge-box",machine="arm64",release="6.6.1"} 1
 func TestLegacyRouterPromKindBackwardCompat(t *testing.T) {
 	legacyCfg := store.HostConfig{
 		SourceType: "prometheus",
-		ScrapeURL:  "http://192.168.1.1:9100/metrics",
+		ScrapeURL:  "http://192.0.2.1:9100/metrics",
 		RouterRole: "gateway",
 		// PromKind intentionally empty (pre-v1.2 stored record)
 	}
@@ -324,7 +324,7 @@ func TestLegacyRouterPromKindBackwardCompat(t *testing.T) {
 	}
 	nodeCfg := store.HostConfig{
 		SourceType: "prometheus",
-		ScrapeURL:  "http://10.0.0.5:9100/metrics",
+		ScrapeURL:  "http://198.51.100.5:9100/metrics",
 		PromKind:   "node",
 	}
 	if got := nodeCfg.EffectivePromKind(nil); got != "node" {
@@ -339,18 +339,18 @@ campus_ttl_hl_128_ok 1
 campus_wan6_keepalive_ok 1
 campus_auth_ok 1
 campus_conntrack_lan_total 520
-campus_conntrack_host_entries{mac="aa:bb:cc:dd:ee:01",ip="192.168.1.219",name="iPhone"} 300
-campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:01",ip="192.168.1.219",name="iPhone"} 42
-campus_conntrack_host_entries{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name="REDMI"} 220
-campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name="REDMI"} 5
+campus_conntrack_host_entries{mac="02:00:00:00:00:01",ip="192.0.2.219",name="device-a"} 300
+campus_conntrack_host_unreplied{mac="02:00:00:00:00:01",ip="192.0.2.219",name="device-a"} 42
+campus_conntrack_host_entries{mac="02:00:00:00:00:02",ip="192.0.2.213",name="device-b"} 220
+campus_conntrack_host_unreplied{mac="02:00:00:00:00:02",ip="192.0.2.213",name="device-b"} 5
 `
 	raw2 := `
 campus_ua3f_up 1
 campus_conntrack_lan_total 310
-campus_conntrack_host_entries{mac="aa:bb:cc:dd:ee:01",ip="192.168.1.219",name="iPhone"} 110
-campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:01",ip="192.168.1.219",name="iPhone"} 2
-campus_conntrack_host_entries{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name="REDMI"} 250
-campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name="REDMI"} 7
+campus_conntrack_host_entries{mac="02:00:00:00:00:01",ip="192.0.2.219",name="device-a"} 110
+campus_conntrack_host_unreplied{mac="02:00:00:00:00:01",ip="192.0.2.219",name="device-a"} 2
+campus_conntrack_host_entries{mac="02:00:00:00:00:02",ip="192.0.2.213",name="device-b"} 250
+campus_conntrack_host_unreplied{mac="02:00:00:00:00:02",ip="192.0.2.213",name="device-b"} 7
 `
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -361,7 +361,7 @@ campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name=
 		ID:        "rtr-test",
 		Name:      "NX30",
 		TokenHash: "tokhash-ct",
-		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.168.1.1:9100/metrics", RouterRole: "gateway"},
+		Config:    store.HostConfig{SourceType: "prometheus", ScrapeURL: "http://192.0.2.1:9100/metrics", RouterRole: "gateway"},
 	})
 	if err != nil {
 		t.Fatalf("create host: %v", err)
@@ -373,7 +373,7 @@ campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name=
 	if res1.Snapshot.Payload.ConntrackLANTotal != 520 || len(res1.Snapshot.Payload.ConntrackHosts) != 2 {
 		t.Fatalf("unexpected conntrack hosts: total=%d hosts=%+v", res1.Snapshot.Payload.ConntrackLANTotal, res1.Snapshot.Payload.ConntrackHosts)
 	}
-	if sum := res1.Snapshot.ToSummary(); sum.ConntrackTop == nil || sum.ConntrackTop.Name != "iPhone" || sum.ConntrackTop.Entries != 300 {
+	if sum := res1.Snapshot.ToSummary(); sum.ConntrackTop == nil || sum.ConntrackTop.Name != "device-a" || sum.ConntrackTop.Entries != 300 {
 		t.Fatalf("unexpected ConntrackTop: %+v", sum.ConntrackTop)
 	}
 	if err := st.UpsertRouterSnapshot(context.Background(), res1.Snapshot, nil); err != nil {
@@ -390,11 +390,11 @@ campus_conntrack_host_unreplied{mac="aa:bb:cc:dd:ee:02",ip="192.168.1.213",name=
 	if err != nil || len(recs) != 2 {
 		t.Fatalf("expected 2 peak records, got err=%v recs=%+v", err, recs)
 	}
-	// iPhone peak stays 300 (never overwritten by lower 110); REDMI peak updates from 220 -> 250
-	if recs[0].Name != "iPhone" || recs[0].PeakEntries != 300 || recs[0].UnrepliedAtPeak != 42 {
+	// device-a peak stays 300 (never overwritten by lower 110); device-b peak updates from 220 -> 250
+	if recs[0].Name != "device-a" || recs[0].PeakEntries != 300 || recs[0].UnrepliedAtPeak != 42 {
 		t.Fatalf("unexpected top peak record: %+v", recs[0])
 	}
-	if recs[1].Name != "REDMI" || recs[1].PeakEntries != 250 || recs[1].UnrepliedAtPeak != 7 {
+	if recs[1].Name != "device-b" || recs[1].PeakEntries != 250 || recs[1].UnrepliedAtPeak != 7 {
 		t.Fatalf("unexpected second peak record: %+v", recs[1])
 	}
 }

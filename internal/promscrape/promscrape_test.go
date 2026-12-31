@@ -18,7 +18,7 @@ func TestParseTextEdgeCases(t *testing.T) {
 # TYPE sample_metric gauge
 node_memory_MemTotal_bytes 239284224
 node_cpu_seconds_total{cpu="cpu0",mode="softirq",} 3160.56
-campus_device_rx_bytes_total{mac="aa:bb:cc:dd:ee:ff",name="foo\"bar\\baz",ip="192.168.1.10"} 1.5e+06
+campus_device_rx_bytes_total{mac="02:00:00:00:00:ff",name="foo\"bar\\baz",ip="192.0.2.10"} 1.5e+06
 node_scrape_collector_duration_seconds{collector="time"} 1.2e-05 1700000000
 bad_nan_metric NaN
 bad_inf_metric +Inf
@@ -45,7 +45,7 @@ unclosed_label{a="x" 10
 
 func TestValidateScrapeURL(t *testing.T) {
 	valid := []string{
-		"http://192.168.1.1:9100/metrics",
+		"http://192.0.2.1:9100/metrics",
 		"https://router.local:9100/metrics",
 	}
 	for _, raw := range valid {
@@ -55,9 +55,9 @@ func TestValidateScrapeURL(t *testing.T) {
 	}
 	invalid := []string{
 		"",
-		"ftp://192.168.1.1/metrics",
+		"ftp://192.0.2.1/metrics",
 		"http:///metrics",
-		"192.168.1.1:9100/metrics",
+		"192.0.2.1:9100/metrics",
 	}
 	for _, raw := range invalid {
 		if _, err := ValidateScrapeURL(raw); err == nil {
@@ -102,8 +102,8 @@ campus_wan6_keepalive_ok 1
 campus_wan6_fail_count 0
 campus_auth_ok 1
 campus_devices_tracked_count 1
-campus_device_rx_bytes_total{mac="aa:bb:cc:dd:ee:ff",name="workstation-01",ip="192.0.2.150"} 200000
-campus_device_tx_bytes_total{mac="aa:bb:cc:dd:ee:ff",name="workstation-01",ip="192.0.2.150"} 100000
+campus_device_rx_bytes_total{mac="02:00:00:00:00:ff",name="device-03",ip="192.0.2.150"} 200000
+campus_device_tx_bytes_total{mac="02:00:00:00:00:ff",name="device-03",ip="192.0.2.150"} 100000
 `
 
 // 30s later: cpu0 +30s total (idle +15, softirq +9 => usage=50%, softirq=30%), cpu1 +30s total (idle +24, softirq +3 => usage=20%, softirq=10%)
@@ -143,8 +143,8 @@ campus_wan6_keepalive_ok 1
 campus_wan6_fail_count 0
 campus_auth_ok 1
 campus_devices_tracked_count 1
-campus_device_rx_bytes_total{mac="aa:bb:cc:dd:ee:ff",name="workstation-01",ip="192.0.2.150"} 260000
-campus_device_tx_bytes_total{mac="aa:bb:cc:dd:ee:ff",name="workstation-01",ip="192.0.2.150"} 130000
+campus_device_rx_bytes_total{mac="02:00:00:00:00:ff",name="device-03",ip="192.0.2.150"} 260000
+campus_device_tx_bytes_total{mac="02:00:00:00:00:ff",name="device-03",ip="192.0.2.150"} 130000
 `
 
 // After router reboot (new boot time & lower counters)
@@ -199,9 +199,9 @@ wifi_radio_up{device="phy1-ap0",htmode="HE80",hwmode="ax",ssid="OpenWrt_5G"} 1
 wifi_radio_channel{device="phy1-ap0",ssid="OpenWrt_5G"} 44
 wifi_radio_frequency_mhz{device="phy1-ap0",ssid="OpenWrt_5G"} 5220
 wifi_radio_clients_count{device="phy1-ap0",ssid="OpenWrt_5G"} 1
-wifi_station_signal_dbm{device="phy1-ap0",mac="aa:bb:cc:dd:ee:ff"} -41
-wifi_station_tx_bitrate_bps{device="phy1-ap0",mac="aa:bb:cc:dd:ee:ff"} 1200900000
-wifi_station_rx_bitrate_bps{device="phy1-ap0",mac="aa:bb:cc:dd:ee:ff"} 1200900000
+wifi_station_signal_dbm{device="phy1-ap0",mac="02:00:00:00:00:ff"} -41
+wifi_station_tx_bitrate_bps{device="phy1-ap0",mac="02:00:00:00:00:ff"} 1200900000
+wifi_station_rx_bitrate_bps{device="phy1-ap0",mac="02:00:00:00:00:ff"} 1200900000
 `
 
 func TestStateTrackerFirstScrapeDeltaRebootAndWrap(t *testing.T) {
@@ -211,7 +211,7 @@ func TestStateTrackerFirstScrapeDeltaRebootAndWrap(t *testing.T) {
 		Name: "Router A",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://192.168.1.1:9100/metrics",
+			ScrapeURL:  "http://192.0.2.1:9100/metrics",
 		},
 	}
 
@@ -277,7 +277,7 @@ func TestStateTrackerFirstScrapeDeltaRebootAndWrap(t *testing.T) {
 		Name: "AP B",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://192.168.1.2:9100/metrics",
+			ScrapeURL:  "http://192.0.2.2:9100/metrics",
 		},
 	}
 	msAP, _ := ParseText(strings.NewReader(sample360T7))
@@ -285,7 +285,7 @@ func TestStateTrackerFirstScrapeDeltaRebootAndWrap(t *testing.T) {
 	if rAP.Snapshot.Role != "ap" || rAP.Snapshot.WifiClientsCount != 1 {
 		t.Fatalf("unexpected AP snapshot: %+v", rAP.Snapshot)
 	}
-	if len(rAP.Snapshot.Payload.WifiStations) != 1 || rAP.Snapshot.Payload.WifiStations[0].Name != "workstation-01" {
+	if len(rAP.Snapshot.Payload.WifiStations) != 1 || rAP.Snapshot.Payload.WifiStations[0].Name != "device-03" {
 		t.Fatalf("expected cross-router MAC name enrichment, got: %+v", rAP.Snapshot.Payload.WifiStations)
 	}
 }
@@ -373,7 +373,7 @@ func TestConvertAtSubsecondRapidScrapeAndCollectorFailure(t *testing.T) {
 		Name: "Router A",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://192.168.1.1:9100/metrics",
+			ScrapeURL:  "http://192.0.2.1:9100/metrics",
 			RouterRole: "gateway",
 		},
 	}
@@ -434,12 +434,12 @@ node_scrape_collector_success{collector="campus_router"} 0
 		Name: "AP B",
 		Config: store.HostConfig{
 			SourceType: "prometheus",
-			ScrapeURL:  "http://192.168.1.2:9100/metrics",
+			ScrapeURL:  "http://192.0.2.2:9100/metrics",
 		},
 	}
 	msAP, _ := ParseText(strings.NewReader(sample360T7))
 	rAP := trRestart.ConvertAt(apHost, msAP, t1.Add(35*time.Second), 40)
-	if len(rAP.Snapshot.Payload.WifiStations) != 1 || rAP.Snapshot.Payload.WifiStations[0].Name != "workstation-01" {
+	if len(rAP.Snapshot.Payload.WifiStations) != 1 || rAP.Snapshot.Payload.WifiStations[0].Name != "device-03" {
 		t.Fatalf("expected SeedMACNames to enrich AP station before gateway scrape, got: %+v", rAP.Snapshot.Payload.WifiStations)
 	}
 }

@@ -176,7 +176,7 @@ type HostConfig struct {
 
 	// Pull-mode settings (empty SourceType or "agent" = push agent; "agent_pull" = passive pull agent; "prometheus" = router/exporter pull).
 	SourceType      string                 `json:"source_type,omitempty"`       // "" | "agent" | "agent_pull" | "prometheus"
-	ScrapeURL       string                 `json:"scrape_url,omitempty"`        // e.g. http://192.168.1.1:9100/metrics
+	ScrapeURL       string                 `json:"scrape_url,omitempty"`        // e.g. http://192.0.2.1:9100/metrics
 	PullURL         string                 `json:"pull_url,omitempty"`          // e.g. http://192.0.2.10:9109
 	ScrapeTimeout   int                    `json:"scrape_timeout,omitempty"`    // seconds, default 8 (or 10 for agent_pull)
 	ProxyURL        string                 `json:"proxy_url,omitempty"`         // persisted in DB; cleared by SanitizeForAPI() before HTTP JSON output

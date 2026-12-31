@@ -567,7 +567,7 @@ func TestEngineProbeDownSSLAndConcurrentDualDriverRace(t *testing.T) {
 	// 3. Plain TCP monitor (no TLS -> TLSExpiryAt==0, TLSDaysLeft==0) must NOT trigger probe_ssl!
 	if _, err := st.CreateMonitor(ctx, store.Monitor{
 		ID: "mon-tcp", Name: "Redis TCP", Type: store.MonitorTypeTCP,
-		Target: "10.0.0.2:6379", Enabled: true,
+		Target: "198.51.100.2:6379", Enabled: true,
 	}); err != nil {
 		t.Fatalf("CreateMonitor mon-tcp: %v", err)
 	}

@@ -384,7 +384,7 @@ export const en = {
   'addHost.subProm': 'Scrape Linux node_exporter, OpenWrt routers/APs, or any application /metrics endpoint.',
   'addHost.subAgentPull': 'For isolated or cloud hosts: PulseGrid actively pulls snapshots over direct or proxy links.',
   'addHost.scrapeUrl': 'Metrics Scrape URL',
-  'addHost.scrapeUrlPlaceholder': 'http://10.0.0.10:9100/metrics',
+  'addHost.scrapeUrlPlaceholder': 'http://198.51.100.10:9100/metrics',
   'addHost.pullUrl': 'Agent Listen URL (Pull URL)',
   'addHost.pullUrlPlaceholder': 'http://192.0.2.10:9109',
   'addHost.pullCmdHint': 'Start the agent in passive listen mode on the target host (HMAC-authenticated pull):',

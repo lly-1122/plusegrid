@@ -96,7 +96,7 @@ func NewScheduler(st *store.Store, opts Options) *Scheduler {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		// Explicitly disable proxy so LAN scrapes (192.168.1.x) are never hijacked by host HTTP_PROXY.
+		// Explicitly disable proxy so private LAN scrapes are never hijacked by host HTTP_PROXY.
 		client = &http.Client{
 			Transport: &http.Transport{
 				Proxy:               nil,

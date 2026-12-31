@@ -107,7 +107,7 @@ func TestMonitorResultsHeartbeatsStatsRetentionAndCascade(t *testing.T) {
 		ID:      "mon-tls",
 		Name:    "DB TLS",
 		Type:    MonitorTypeTLS,
-		Target:  "10.0.0.5:5432",
+		Target:  "198.51.100.5:5432",
 		Enabled: true,
 	})
 	if err != nil {

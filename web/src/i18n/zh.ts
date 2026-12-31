@@ -386,7 +386,7 @@ export const zh: Record<MessageKey, string> = {
   'addHost.subProm': '通用拉取 Linux node_exporter、OpenWrt 路由/AP 或任意应用 /metrics 端点。',
   'addHost.subAgentPull': '适用于隔离内网或云平台主机：由 PulseGrid（可经代理）主动拉取探针快照。',
   'addHost.scrapeUrl': '指标拉取地址 (Scrape URL)',
-  'addHost.scrapeUrlPlaceholder': 'http://10.0.0.10:9100/metrics',
+  'addHost.scrapeUrlPlaceholder': 'http://198.51.100.10:9100/metrics',
   'addHost.pullUrl': '探针监听地址 (Pull URL)',
   'addHost.pullUrlPlaceholder': 'http://192.0.2.10:9109',
   'addHost.pullCmdHint': '在目标机上以被动监听模式启动探针（支持只读拉取与 HMAC 鉴权）：',

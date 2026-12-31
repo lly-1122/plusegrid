@@ -148,7 +148,7 @@ export function MonitorFormModal({
     type === 'http'
       ? 'https://console.internal:8443/health'
       : type === 'tcp'
-        ? '10.0.0.5:3306 / db.internal:5432'
+        ? '198.51.100.5:3306 / db.example.internal:5432'
         : 'api.internal:6443';
 
   return (
